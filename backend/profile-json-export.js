@@ -62,7 +62,7 @@ export async function buildProfilesJsonExport({ db, profileIds = [], readBrowser
 
     const groupMap = new Map(db.prepare('SELECT id, name FROM groups').all().map((g) => [g.id, g.name]));
 
-    const stats = { total: rows.length, cookiesFromDb: 0, cookiesFromBrowser: 0, noCookies: 0, browserFailed: [], browserSkipped: [] };
+    const stats = { total: rows.length, cookiesFromDb: 0, cookiesFromBrowser: 0, noCookies: 0, browserFailed: [], browserSkipped: [], browserCookieIds: [] };
     const profiles = [];
 
     for (const row of rows) {
@@ -77,6 +77,7 @@ export async function buildProfilesJsonExport({ db, profileIds = [], readBrowser
                 cookies = (await readBrowserCookies(row)) || [];
                 if (cookies.length > 0) {
                     stats.cookiesFromBrowser++;
+                    stats.browserCookieIds.push(row.id);
                 } else {
                     stats.noCookies++;
                 }

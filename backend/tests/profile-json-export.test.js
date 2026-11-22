@@ -51,6 +51,7 @@ test('exports DB cookies without touching the browser, in importable v3 format',
     assert.deepEqual(browserCalls, ['userB'], 'only profiles without DB cookies hit the browser');
     assert.equal(stats.cookiesFromDb, 1);
     assert.equal(stats.cookiesFromBrowser, 1);
+    assert.deepEqual(stats.browserCookieIds, ['p2'], 'only browser-read cookies are flagged for saving');
 
     const a = data.profiles.find((p) => p.name === 'userA');
     assert.equal(a.groupName, 'Kênh 1');

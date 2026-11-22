@@ -739,6 +739,16 @@ app.post('/api/profiles/export-import-json', async (req, res) => {
             return res.status(400).json({ error: 'Không tìm thấy profile nào để xuất' });
         }
 
+        // Keep cookies read from the browser so the next export does not need to open it again.
+        if (stats.browserCookieIds.length > 0) {
+            const saveCookies = db.prepare('UPDATE profiles SET cookies = ? WHERE id = ?');
+            const cookiesById = new Map(data.profiles.map((p) => [p.id, p.cookies]));
+            db.transaction((ids) => {
+                for (const id of ids) saveCookies.run(JSON.stringify(cookiesById.get(id)), id);
+            })(stats.browserCookieIds);
+            console.log(`[export-json] saved browser cookies to DB for ${stats.browserCookieIds.length} profile(s)`);
+        }
+
         const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
         const filename = `tiktok-profiles-export-${data.profiles.length}profiles-${dateStr}.json`;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
