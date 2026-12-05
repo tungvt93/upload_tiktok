@@ -74,7 +74,11 @@ def _resolve_video_codec() -> str:
     print("[concat_pipeline] No HW encoder found, falling back to libx264")
     return "libx264"
 
-def concat_videos(video1, video2, output_path):
+def concat_videos(video1, video2, output_path, clip2_start=None, clip2_duration=None):
+    """Append video2 to the end of video1.
+
+    If clip2_start/clip2_duration are given, only that slice of video2 is appended.
+    """
     video1 = Path(video1).resolve()
     video2 = Path(video2).resolve()
     output_path = Path(output_path).resolve()
@@ -82,12 +86,14 @@ def concat_videos(video1, video2, output_path):
     has_a1 = _has_audio(video1)
     has_a2 = _has_audio(video2)
     dur1 = _get_duration(video1)
-    dur2 = _get_duration(video2)
+    dur2 = clip2_duration if clip2_duration is not None else _get_duration(video2)
 
     cmd = [_ffmpeg_binary(), "-y"]
-    
+
     # Inputs:
     cmd.extend(["-i", str(video1)])
+    if clip2_start is not None and clip2_duration is not None:
+        cmd.extend(["-ss", f"{clip2_start:.3f}", "-t", f"{clip2_duration:.3f}"])
     cmd.extend(["-i", str(video2)])
 
     filter_complex = []
@@ -160,13 +166,29 @@ def concat_videos(video1, video2, output_path):
         subprocess.run(full_cmd, check=True)
 
 def main():
-    parser = argparse.ArgumentParser(description="Concatenate video with a random video from a folder.")
+    parser = argparse.ArgumentParser(description="Append a random clip (from a folder, or cut from the video itself) to the end of a video.")
     parser.add_argument("--video", required=True, help="Path to main downloaded video")
-    parser.add_argument("--concat-dir", required=True, help="Folder containing videos to concat with")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--concat-dir", help="Folder containing videos; a random one is appended")
+    source.add_argument("--self-clip", action="store_true", help="Cut a random sub-1s slice of --video and append it")
+    parser.add_argument("--clip-min", type=float, default=0.5, help="Min self-clip length in seconds (default 0.5)")
+    parser.add_argument("--clip-max", type=float, default=0.9, help="Max self-clip length in seconds (default 0.9)")
     parser.add_argument("--output", required=True, help="Output file path")
-    
+
     args = parser.parse_args()
-    
+
+    if args.self_clip:
+        total = _get_duration(args.video)
+        if total <= 0:
+            print(f"Error: Could not read duration of {args.video}.")
+            sys.exit(1)
+        clip_len = min(random.uniform(args.clip_min, args.clip_max), total)
+        start = random.uniform(0, max(0.0, total - clip_len))
+        print(f"Self clip: {clip_len:.3f}s from {start:.3f}s (video is {total:.3f}s)")
+        concat_videos(args.video, args.video, args.output, clip2_start=start, clip2_duration=clip_len)
+        print("Concatenation finished successfully.")
+        return
+
     concat_dir = Path(args.concat_dir).resolve()
     if not concat_dir.exists():
         print(f"Error: Concat directory {concat_dir} does not exist.")

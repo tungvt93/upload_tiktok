@@ -3244,19 +3244,6 @@ app.post('/api/upload-profile', async (req, res) => {
             fs.mkdirSync(videoFolder, { recursive: true });
         }
 
-        // Concat render: the downloaded video gets a random video from concat_videos appended to its end.
-        // Check up front so we don't download a video we can't render.
-        const concatVideosFolder = path.join(__dirname, '..', 'concat_videos');
-        if (!fs.existsSync(concatVideosFolder)) {
-            fs.mkdirSync(concatVideosFolder, { recursive: true });
-        }
-        const concatCandidates = fs.readdirSync(concatVideosFolder).filter(f =>
-            ['.mp4', '.mov', '.mkv', '.avi', '.webm'].includes(path.extname(f).toLowerCase())
-        );
-        if (concatCandidates.length === 0) {
-            throw new Error(`No videos found in concat folder: ${concatVideosFolder}`);
-        }
-
         // Detect if the URL is a YouTube link
         const isYouTube = /(?:youtube\.com\/(?:shorts\/|watch\?v=|embed\/|v\/)|youtu\.be\/)/.test(video_url);
 
@@ -3662,7 +3649,8 @@ app.post('/api/upload-profile', async (req, res) => {
             return;
 
         } else {
-            // Always concat-render in this flow: downloaded video + a random video from concat_videos at the end.
+            // Always concat-render in this flow: cut a random sub-1s slice of the downloaded video itself
+            // and append it to the end.
             const renderedFilePath = path.join(videoFolder, `rendered_${path.basename(safeFileName, path.extname(safeFileName))}.mp4`);
             console.log(`[${currentProfile.name}] Starting concat render: ${downloadedFilePath} -> ${renderedFilePath}`);
 
@@ -3671,7 +3659,7 @@ app.post('/api/upload-profile', async (req, res) => {
             const concatArgs = [
                 path.join(__dirname, 'concat.py'),
                 '--video', downloadedFilePath,
-                '--concat-dir', concatVideosFolder,
+                '--self-clip',
                 '--output', renderedFilePath
             ];
 
@@ -3691,7 +3679,7 @@ app.post('/api/upload-profile', async (req, res) => {
                 child.on('error', (err) => { child.kill(); reject(err); });
             });
 
-            const selectedLine = stdoutData.split('\n').find(l => l.startsWith('Selected video for concatenation:'));
+            const selectedLine = stdoutData.split('\n').find(l => l.startsWith('Self clip:'));
             if (selectedLine) console.log(`[${currentProfile.name}] ${selectedLine.trim()}`);
             if (!fs.existsSync(renderedFilePath)) {
                 throw new Error(`concat.py finished but output not found: ${renderedFilePath}`);
