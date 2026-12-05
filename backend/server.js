@@ -3241,10 +3241,17 @@ app.post('/api/upload-profile', async (req, res) => {
             fs.mkdirSync(videoFolder, { recursive: true });
         }
 
-        // Ensure backgrounds folder exists (for render pipeline)
-        const backgroundsFolder = path.join(__dirname, 'backgrounds');
-        if (!fs.existsSync(backgroundsFolder)) {
-            fs.mkdirSync(backgroundsFolder, { recursive: true });
+        // Concat render: the downloaded video gets a random video from concat_videos appended to its end.
+        // Check up front so we don't download a video we can't render.
+        const concatVideosFolder = path.join(__dirname, '..', 'concat_videos');
+        if (!fs.existsSync(concatVideosFolder)) {
+            fs.mkdirSync(concatVideosFolder, { recursive: true });
+        }
+        const concatCandidates = fs.readdirSync(concatVideosFolder).filter(f =>
+            ['.mp4', '.mov', '.mkv', '.avi', '.webm'].includes(path.extname(f).toLowerCase())
+        );
+        if (concatCandidates.length === 0) {
+            throw new Error(`No videos found in concat folder: ${concatVideosFolder}`);
         }
 
         // Detect if the URL is a YouTube link
@@ -3651,16 +3658,12 @@ app.post('/api/upload-profile', async (req, res) => {
             // Skip the rest of the handler (already responded and launched background job)
             return;
 
-        } else if (currentProfile.render_concat_video !== 0 && currentProfile.render_concat_video !== undefined) {
-            const renderedFilePath = path.join(videoFolder, `rendered_${safeFileName}`);
+        } else {
+            // Always concat-render in this flow: downloaded video + a random video from concat_videos at the end.
+            const renderedFilePath = path.join(videoFolder, `rendered_${path.basename(safeFileName, path.extname(safeFileName))}.mp4`);
             console.log(`[${currentProfile.name}] Starting concat render: ${downloadedFilePath} -> ${renderedFilePath}`);
 
             const pythonBinary = process.platform === 'win32' ? 'python' : 'python3';
-            const concatVideosFolder = path.join(__dirname, '..', 'concat_videos');
-
-            if (!fs.existsSync(concatVideosFolder)) {
-                fs.mkdirSync(concatVideosFolder, { recursive: true });
-            }
 
             const concatArgs = [
                 path.join(__dirname, 'concat.py'),
@@ -3669,54 +3672,40 @@ app.post('/api/upload-profile', async (req, res) => {
                 '--output', renderedFilePath
             ];
 
+            let stdoutData = '';
             await new Promise((resolve, reject) => {
-                const child = safeSpawn(pythonBinary, concatArgs);
-                let stdoutData = '';
+                const child = safeSpawn(pythonBinary, concatArgs, 30 * 60 * 1000);
                 let stderrData = '';
                 child.stdout.on('data', (data) => stdoutData += data.toString());
                 child.stderr.on('data', (data) => stderrData += data.toString());
                 child.on('close', (code) => {
                     if (code === 0) resolve();
-                    else reject(new Error(`concat.py exited with code ${code}. Stderr: ${stderrData}`));
+                    else {
+                        if (fs.existsSync(renderedFilePath)) { try { fs.unlinkSync(renderedFilePath); } catch (e) {} }
+                        reject(new Error(`concat.py exited with code ${code}. Stderr: ${stderrData}`));
+                    }
                 });
                 child.on('error', (err) => { child.kill(); reject(err); });
             });
+
+            const selectedLine = stdoutData.split('\n').find(l => l.startsWith('Selected video for concatenation:'));
+            if (selectedLine) console.log(`[${currentProfile.name}] ${selectedLine.trim()}`);
+            if (!fs.existsSync(renderedFilePath)) {
+                throw new Error(`concat.py finished but output not found: ${renderedFilePath}`);
+            }
 
             console.log(`[${currentProfile.name}] Concat render complete. Replacing original downloaded video file...`);
+            // concat.py always outputs H.264/AAC, so the final file is .mp4 whatever the source extension was
+            const srcBase = path.basename(downloadedFilePath, path.extname(downloadedFilePath));
+            let finalFilePath = path.join(path.dirname(downloadedFilePath), `${srcBase}.mp4`);
+            if (finalFilePath !== downloadedFilePath && fs.existsSync(finalFilePath)) {
+                // Never overwrite an unrelated file that happens to share the name
+                finalFilePath = path.join(path.dirname(downloadedFilePath), `${srcBase}_${randomUUID().slice(0, 8)}.mp4`);
+            }
             if (fs.existsSync(downloadedFilePath)) fs.unlinkSync(downloadedFilePath);
-            fs.renameSync(renderedFilePath, downloadedFilePath);
-            console.log(`[${currentProfile.name}] Video fully replaced with concat-rendered version.`);
-        } else if (currentProfile.needs_render !== 0) {
-            const renderedFilePath = path.join(videoFolder, `rendered_${safeFileName}`);
-            console.log(`[${currentProfile.name}] Starting render pipeline via render.py: ${downloadedFilePath} -> ${renderedFilePath}`);
-
-            const pythonBinary = process.platform === 'win32' ? 'python' : 'python3';
-            const renderArgs = [
-                path.join(__dirname, 'render.py'),
-                '--video', downloadedFilePath,
-                '--backgrounds', backgroundsFolder,
-                '--output', renderedFilePath
-            ];
-
-            await new Promise((resolve, reject) => {
-                const child = safeSpawn(pythonBinary, renderArgs);
-                let stdoutData = '';
-                let stderrData = '';
-                child.stdout.on('data', (data) => stdoutData += data.toString());
-                child.stderr.on('data', (data) => stderrData += data.toString());
-                child.on('close', (code) => {
-                    if (code === 0) resolve();
-                    else reject(new Error(`render.py exited with code ${code}. Stderr: ${stderrData}`));
-                });
-                child.on('error', (err) => { child.kill(); reject(err); });
-            });
-
-            console.log(`[${currentProfile.name}] Render complete. Replacing original downloaded video file...`);
-            if (fs.existsSync(downloadedFilePath)) fs.unlinkSync(downloadedFilePath);
-            fs.renameSync(renderedFilePath, downloadedFilePath);
-            console.log(`[${currentProfile.name}] Video fully replaced with bypass-rendered version.`);
-        } else {
-            console.log(`[${currentProfile.name}] Bypass Render is enabled for this profile. Skipping render pipeline.`);
+            fs.renameSync(renderedFilePath, finalFilePath);
+            downloadedFilePath = finalFilePath;
+            console.log(`[${currentProfile.name}] Video fully replaced with concat-rendered version: ${downloadedFilePath}`);
         }
 
         // Respond immediately before triggering the browser automation
