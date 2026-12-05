@@ -46,13 +46,21 @@ def _has_audio(path) -> bool:
         return False
 
 def _ffmpeg_encoder_available(encoder: str) -> bool:
+    """True only if the encoder actually works on this machine.
+
+    `ffmpeg -h encoder=X` only says the encoder was compiled in; h264_nvenc is listed even
+    without an NVIDIA GPU/driver (then it fails with "Cannot load nvcuda.dll"). So encode a
+    tiny test clip to null and check it succeeds.
+    """
     binary = _ffmpeg_binary()
     try:
         r = subprocess.run(
-            [binary, "-hide_banner", "-h", f"encoder={encoder}"],
+            [binary, "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+             "-c:v", encoder, "-pix_fmt", "yuv420p", "-f", "null", "-"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=20,
         )
         return r.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -126,30 +134,30 @@ def concat_videos(video1, video2, output_path):
     if has_audio_output:
         cmd.extend(["-map", "[outa]"])
 
+    def _encode_args(vcodec):
+        args = ["-c:v", vcodec, "-pix_fmt", "yuv420p", "-r", "30"]
+        if vcodec == "libx264":
+            args += ["-preset", "fast", "-crf", "23"]
+        elif "nvenc" in vcodec:
+            args += ["-preset", "p1", "-cq", "28", "-b:v", "2000k"]
+        elif "qsv" in vcodec:
+            args += ["-global_quality", "25"]
+        if has_audio_output:
+            args += ["-c:a", "aac", "-b:a", "128k"]
+        return args + [str(output_path)]
+
     vcodec = _resolve_video_codec()
-    cmd.extend([
-        "-c:v", vcodec,
-        "-pix_fmt", "yuv420p",
-        "-r", "30",
-    ])
-    
-    if vcodec == "libx264":
-        cmd.extend(["-preset", "fast", "-crf", "23"])
-    elif "nvenc" in vcodec:
-        cmd.extend(["-preset", "p1", "-cq", "28", "-b:v", "2000k"])
-    elif "qsv" in vcodec:
-        cmd.extend(["-global_quality", "25"])
-        
-    if has_audio_output:
-        cmd.extend([
-            "-c:a", "aac",
-            "-b:a", "128k"
-        ])
-        
-    cmd.append(str(output_path))
-    
-    print(f"Running command: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True)
+    full_cmd = cmd + _encode_args(vcodec)
+    print(f"Running command: {' '.join(full_cmd)}")
+    try:
+        subprocess.run(full_cmd, check=True)
+    except subprocess.CalledProcessError:
+        if vcodec == "libx264":
+            raise
+        # HW encoder passed the probe but failed on the real job: retry on CPU
+        print(f"[concat_pipeline] {vcodec} failed, retrying with libx264")
+        full_cmd = cmd + _encode_args("libx264")
+        subprocess.run(full_cmd, check=True)
 
 def main():
     parser = argparse.ArgumentParser(description="Concatenate video with a random video from a folder.")

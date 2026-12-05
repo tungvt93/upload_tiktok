@@ -3225,9 +3225,12 @@ app.post('/api/upload-profile', async (req, res) => {
         return child;
     };
 
-    req.on('close', () => {
-        if (activeProcesses.length > 0) {
-            console.log(`[${profile.name}] Request closed/aborted. Killing ${activeProcesses.length} active process(es)...`);
+    // req 'close' fires as soon as the body is read (Node >= 16), not on client abort, and was
+    // killing the first yt-dlp call. Use res 'close' and only treat it as an abort when the
+    // response was never finished (so background long-render jobs after res.json are untouched).
+    res.on('close', () => {
+        if (!res.writableFinished && activeProcesses.length > 0) {
+            console.log(`[${profile.name}] Client disconnected before response. Killing ${activeProcesses.length} active process(es)...`);
             for (const child of activeProcesses) {
                 try { child.kill('SIGKILL'); } catch (e) {}
             }
