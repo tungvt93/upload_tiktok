@@ -70,7 +70,8 @@ setInterval(() => {
 }, 1000);
 
 app.use(cors());
-app.use(express.json());
+// Default body limit is 100kb, too small for profile imports that carry cookies (PayloadTooLargeError).
+app.use(express.json({ limit: '50mb' }));
 
 // Catch unhandled exceptions and promise rejections to prevent Playwright abrupt closures from crashing the server
 process.on('uncaughtException', (err) => {
@@ -626,6 +627,51 @@ function benchYtDlpProxy(proxyUrl) {
 
 function pickRandom(arr) {
     return arr.length ? arr[Math.floor(Math.random() * arr.length)] : null;
+}
+
+// YouTube yt-dlp calls with proxy rotation. Attempt 1 is direct. If YouTube blocks the
+// request (bot check / 429 / 403) or the proxy fails at transport level, the next attempt
+// goes through a random profile proxy (each proxy tried at most once per call). Other
+// errors (private / unavailable video) are not retried: a different IP won't fix them.
+// `spawnChild` is the caller's tracked spawner, so request-abort still kills the process.
+const YT_BLOCK_RE = /Sign in to confirm|not a bot|HTTP Error 429|HTTP Error 403|Too Many Requests/i;
+
+async function runYtDlpWithRotation(args, { spawnChild, label = 'yt-dlp' } = {}) {
+    const proxyPool = getYtDlpProxyPool();
+    const maxAttempts = 1 + Math.min(4, proxyPool.length);
+    const triedProxies = new Set();
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const proxyUrl = attempt > 1 ? pickRandom(proxyPool.filter(u => !triedProxies.has(u))) : null;
+        if (attempt > 1 && !proxyUrl) break;
+        if (proxyUrl) triedProxies.add(proxyUrl);
+        const proxyArgs = proxyUrl ? ['--proxy', proxyUrl] : [];
+        try {
+            return await new Promise((resolve, reject) => {
+                const child = spawnChild('yt-dlp', [...proxyArgs, ...args]);
+                let stdout = '';
+                let stderr = '';
+                child.stdout.setEncoding('utf8');
+                child.stdout.on('data', (data) => { stdout += data; });
+                child.stderr.on('data', (data) => { stderr += data.toString(); });
+                child.on('close', (code) => {
+                    if (code === 0) resolve(stdout);
+                    else reject(new Error(`yt-dlp exited with code ${code}. Stderr: ${stderr}`));
+                });
+                child.on('error', (err) => reject(err));
+            });
+        } catch (err) {
+            lastErr = err;
+            const msg = String(err.message || err);
+            if (proxyUrl && isProxyTransportError(msg)) benchYtDlpProxy(proxyUrl);
+            const retriable = YT_BLOCK_RE.test(msg) || isProxyTransportError(msg);
+            if (!retriable || attempt >= maxAttempts) break;
+            const via = proxyUrl ? ` via proxy ${proxyUrl.replace(/\/\/.*@/, '//***@')}` : ' (direct)';
+            console.log(`[${label}] yt-dlp attempt ${attempt}${via} blocked/failed, rotating: ${msg.split('\n')[0].slice(0, 200)}`);
+            await new Promise((r) => setTimeout(r, 2000));
+        }
+    }
+    throw lastErr;
 }
 
 async function injectProfileCookies(browser, profile) {
@@ -3240,30 +3286,23 @@ app.post('/api/upload-profile', async (req, res) => {
             let targetUrl = videoId ? `https://youtube.com/shorts/${videoId}` : video_url;
             console.log(`[${profile.name}] YouTube detected. Checking if video is a Short: ${targetUrl}`);
 
-            let originalTitle = await new Promise((resolve) => {
-                const child = safeSpawn('yt-dlp', ['--js-runtimes', `node:${process.execPath}`, '--get-title', '--no-playlist', ...cookieArgs, targetUrl]);
-                let titleData = '';
-                child.stdout.on('data', (data) => { titleData += data.toString(); });
-                child.on('close', (code) => {
-                    if (code === 0 && titleData.trim()) resolve(titleData.trim());
-                    else resolve(null);
-                });
-                child.on('error', () => resolve(null));
-            });
+            // Title lookups and the download use runYtDlpWithRotation (direct first, then proxies on a block).
+            const ytOpts = { spawnChild: safeSpawn, label: profile.name };
+            const fetchYtTitle = async (url) => {
+                try {
+                    const out = await runYtDlpWithRotation(['--js-runtimes', `node:${process.execPath}`, '--get-title', '--no-playlist', ...cookieArgs, url], ytOpts);
+                    return out.trim() || null;
+                } catch (e) {
+                    return null;
+                }
+            };
+
+            let originalTitle = await fetchYtTitle(targetUrl);
 
             if (!originalTitle && videoId) {
                 targetUrl = `https://youtube.com/watch?v=${videoId}`;
                 console.log(`[${profile.name}] Short not found. Falling back to Long video format: ${targetUrl}`);
-                originalTitle = await new Promise((resolve) => {
-                    const child = safeSpawn('yt-dlp', ['--js-runtimes', `node:${process.execPath}`, '--get-title', '--no-playlist', ...cookieArgs, targetUrl]);
-                    let titleData = '';
-                    child.stdout.on('data', (data) => { titleData += data.toString(); });
-                    child.on('close', (code) => {
-                        if (code === 0 && titleData.trim()) resolve(titleData.trim());
-                        else resolve('video');
-                    });
-                    child.on('error', () => resolve('video'));
-                });
+                originalTitle = (await fetchYtTitle(targetUrl)) || 'video';
             }
 
             console.log(`[${profile.name}] Original title: "${originalTitle}"`);
@@ -3284,17 +3323,7 @@ app.post('/api/upload-profile', async (req, res) => {
                 ...cookieArgs
             ];
 
-            await new Promise((resolve, reject) => {
-                const child = safeSpawn('yt-dlp', downloadArgs);
-                let stderrData = '';
-                child.stdout.on('data', () => {});
-                child.stderr.on('data', (data) => { stderrData += data.toString(); });
-                child.on('close', (code) => {
-                    if (code === 0) resolve();
-                    else reject(new Error(`yt-dlp exited with code ${code}. Stderr: ${stderrData}`));
-                });
-                child.on('error', (err) => { child.kill(); reject(err); });
-            });
+            await runYtDlpWithRotation(downloadArgs, ytOpts);
 
             console.log(`[${profile.name}] YouTube download complete via yt-dlp.`);
 
@@ -3805,7 +3834,7 @@ app.post('/api/open-profile', async (req, res) => {
         });
 
         const page = await browser.newPage();
-        await page.goto('https://www.tiktok.com', { waitUntil: 'domcontentloaded' }).catch(() => null);
+        await page.goto('https://www.tiktok.com/tiktokstudio/content', { waitUntil: 'domcontentloaded' }).catch(() => null);
 
         res.json({ status: 'opened', profile: profile.name });
     } catch (error) {

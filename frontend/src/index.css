@@ -1334,14 +1334,22 @@ select.input optgroup {
   letter-spacing: 0.02em;
 }
 
+/* Floating notification: fixed overlay so it never pushes the page content down. */
 .toast {
-  padding: 16px 24px;
+  position: fixed;
+  top: 20px;
+  right: 24px;
+  z-index: 1000;
+  margin: 0;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 12px 18px;
   border-radius: var(--radius-lg);
-  margin-bottom: 32px;
   display: flex;
   align-items: center;
-  gap: 12px;
-  z-index: 100;
+  gap: 10px;
+  font-size: 0.95rem;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
 }
 
 .toast strong {

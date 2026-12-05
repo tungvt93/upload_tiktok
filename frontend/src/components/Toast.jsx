@@ -2,7 +2,8 @@ import React from 'react';
 import { AlertCircle, CheckCircle2 } from 'lucide-react';
 import { motion } from 'framer-motion';
 
-// Transient success/error/warning/info banner rendered above the active view.
+// Transient success/error/warning/info notification. Floats fixed at the top-right
+// (see .toast in index.css) so showing it never shifts the page layout.
 // Props:
 //   message – { type: 'success' | 'error' | 'warning' | 'info', text: string } | null
 const Toast = ({ message }) => {
@@ -21,11 +22,15 @@ const Toast = ({ message }) => {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: -20 }}
-      animate={{ opacity: 1, y: 0 }}
+      initial={{ opacity: 0, y: -12, scale: 0.98 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={{ duration: 0.18, ease: 'easeOut' }}
+      role="status"
+      aria-live="polite"
       className="glass toast"
       style={{
-        background: p.bg,
+        // Solid card underlay keeps the text readable over whatever is beneath.
+        background: `linear-gradient(${p.bg}, ${p.bg}), var(--card-bg)`,
         color: p.color,
         border: `1px solid ${p.border}`
       }}
