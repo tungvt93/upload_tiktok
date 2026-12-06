@@ -3178,6 +3178,43 @@ app.post('/api/upload_new_video', async (req, res) => {
 });
 */
 
+// --- Music rotation for /api/upload-profile ---
+// The normal flow picks music_search[i % n] where i is the video's index within one run. This API
+// uploads one file per run, so i is always 0 and it would always get the first song. Keep a
+// per-profile cursor in its own table and hand runSingleProfile a copy of the profile whose
+// music_search holds just the song for this turn. The profiles row and the old flow are untouched.
+db.exec(`CREATE TABLE IF NOT EXISTS upload_profile_music_cursor (
+    profile_id TEXT PRIMARY KEY,
+    next_index INTEGER NOT NULL DEFAULT 0
+)`);
+
+function pickUploadProfileMusic(profile) {
+    const raw = (profile.music_search || '').trim();
+    const list = raw ? raw.split(',').map(s => s.trim()).filter(Boolean) : [];
+    if (list.length <= 1) return { profile, index: 0, total: list.length, song: list[0] || null };
+    const row = db.prepare('SELECT next_index FROM upload_profile_music_cursor WHERE profile_id = ?').get(String(profile.id));
+    const index = (row ? row.next_index : 0) % list.length;
+    return { profile: { ...profile, music_search: list[index] }, index, total: list.length, song: list[index] };
+}
+
+function advanceUploadProfileMusic(profile, pick) {
+    if (!pick || pick.total <= 1) return;
+    const next = (pick.index + 1) % pick.total;
+    db.prepare(`INSERT INTO upload_profile_music_cursor (profile_id, next_index) VALUES (?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET next_index = excluded.next_index`).run(String(profile.id), next);
+}
+
+// Upload one file with the profile's next song, and move the cursor on only if it was uploaded.
+async function runSingleProfileWithMusicRotation(profile, filePath) {
+    const pick = pickUploadProfileMusic(profile);
+    if (Number(profile.set_music) === 1 && pick.total > 1) {
+        console.log(`[${profile.name}] upload-profile music [Bài ${pick.index + 1}/${pick.total}]: "${pick.song}"`);
+    }
+    const result = await runSingleProfile(pick.profile, false, 0, false, filePath);
+    if (result && result.uploadedCount > 0) advanceUploadProfileMusic(profile, pick);
+    return result;
+}
+
 app.post('/api/upload-profile', async (req, res) => {
     const { profile_name, video_url } = req.body;
 
@@ -3630,7 +3667,7 @@ app.post('/api/upload-profile', async (req, res) => {
                         console.log(`[${currentProfile.name}] Segment ${i + 1} rendered. Uploading immediately...`);
 
                         // Upload this single segment immediately
-                        await runSingleProfile(currentProfile, false, 0, false, outputFile);
+                        await runSingleProfileWithMusicRotation(currentProfile, outputFile);
 
                         console.log(`[${currentProfile.name}] Segment ${i + 1}/${numSegments} upload done.`);
                     }
@@ -3710,7 +3747,8 @@ app.post('/api/upload-profile', async (req, res) => {
 
         // Trigger upload in background AFTER responding
         console.log(`[${currentProfile.name}] Triggering runSingleProfile now...`);
-        runSingleProfile(currentProfile, false, 0, false, downloadedFilePath);
+        runSingleProfileWithMusicRotation(currentProfile, downloadedFilePath)
+            .catch(err => console.error(`[${currentProfile.name}] upload-profile upload error:`, err.message));
 
     } catch (error) {
         console.error(`Error in /api/upload-profile:`, error.message);
