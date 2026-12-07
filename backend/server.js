@@ -636,6 +636,54 @@ function pickRandom(arr) {
 // `spawnChild` is the caller's tracked spawner, so request-abort still kills the process.
 const YT_BLOCK_RE = /Sign in to confirm|not a bot|HTTP Error 429|HTTP Error 403|Too Many Requests/i;
 
+// yt-dlp rewrites its --cookies file on exit by truncating it and writing it again. When several
+// yt-dlp processes share backend/cookies.txt, one can read it while another has just emptied it
+// ("does not look like a Netscape format cookies file"), and a process killed mid-write leaves it
+// broken. So each run gets its own copy, and the refreshed cookies are put back with an atomic
+// rename: the shared file is never seen empty or half written.
+function isNetscapeCookieFile(filePath) {
+    try {
+        const head = fs.readFileSync(filePath, 'utf8').replace(/^﻿/, '').slice(0, 64);
+        return head.startsWith('# Netscape HTTP Cookie File') || head.startsWith('# HTTP Cookie File');
+    } catch (e) {
+        return false;
+    }
+}
+
+function withPrivateCookieCopy(args, label) {
+    const idx = args.indexOf('--cookies');
+    if (idx === -1 || idx + 1 >= args.length) return { args, done: () => {} };
+    const sharedPath = args[idx + 1];
+    const noCookies = [...args.slice(0, idx), ...args.slice(idx + 2)];
+    if (!isNetscapeCookieFile(sharedPath)) {
+        console.warn(`[${label}] ${sharedPath} is not a valid Netscape cookie file, running yt-dlp without cookies.`);
+        return { args: noCookies, done: () => {} };
+    }
+    const privatePath = `${sharedPath}.run-${randomUUID().slice(0, 8)}`;
+    try {
+        fs.copyFileSync(sharedPath, privatePath);
+    } catch (e) {
+        console.warn(`[${label}] Could not copy cookies.txt (${e.message}), running yt-dlp without cookies.`);
+        return { args: noCookies, done: () => {} };
+    }
+    const privateArgs = [...args];
+    privateArgs[idx + 1] = privatePath;
+    return {
+        args: privateArgs,
+        done: (succeeded) => {
+            try {
+                if (succeeded && isNetscapeCookieFile(privatePath)) {
+                    fs.renameSync(privatePath, sharedPath); // atomic replace keeps YouTube cookie refreshes
+                    return;
+                }
+            } catch (e) {
+                console.warn(`[${label}] Could not save refreshed cookies (${e.message}); keeping the old cookies.txt.`);
+            }
+            try { fs.unlinkSync(privatePath); } catch (e) {}
+        },
+    };
+}
+
 async function runYtDlpWithRotation(args, { spawnChild, label = 'yt-dlp' } = {}) {
     const proxyPool = getYtDlpProxyPool();
     const maxAttempts = 1 + Math.min(4, proxyPool.length);
@@ -646,9 +694,11 @@ async function runYtDlpWithRotation(args, { spawnChild, label = 'yt-dlp' } = {})
         if (attempt > 1 && !proxyUrl) break;
         if (proxyUrl) triedProxies.add(proxyUrl);
         const proxyArgs = proxyUrl ? ['--proxy', proxyUrl] : [];
+        const cookies = withPrivateCookieCopy(args, label);
+        let succeeded = false;
         try {
-            return await new Promise((resolve, reject) => {
-                const child = spawnChild('yt-dlp', [...proxyArgs, ...args]);
+            const out = await new Promise((resolve, reject) => {
+                const child = spawnChild('yt-dlp', [...proxyArgs, ...cookies.args]);
                 let stdout = '';
                 let stderr = '';
                 child.stdout.setEncoding('utf8');
@@ -660,6 +710,8 @@ async function runYtDlpWithRotation(args, { spawnChild, label = 'yt-dlp' } = {})
                 });
                 child.on('error', (err) => reject(err));
             });
+            succeeded = true;
+            return out;
         } catch (err) {
             lastErr = err;
             const msg = String(err.message || err);
@@ -669,6 +721,8 @@ async function runYtDlpWithRotation(args, { spawnChild, label = 'yt-dlp' } = {})
             const via = proxyUrl ? ` via proxy ${proxyUrl.replace(/\/\/.*@/, '//***@')}` : ' (direct)';
             console.log(`[${label}] yt-dlp attempt ${attempt}${via} blocked/failed, rotating: ${msg.split('\n')[0].slice(0, 200)}`);
             await new Promise((r) => setTimeout(r, 2000));
+        } finally {
+            cookies.done(succeeded);
         }
     }
     throw lastErr;
