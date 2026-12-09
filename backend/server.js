@@ -468,6 +468,28 @@ try {
     console.error('Migration error (music_search column):', err);
 }
 
+// Migration: index_music — position in music_search of the song the next upload will use.
+// uploadVideo reads it, and moves it on by 1 after each successful upload (back to 0 past the end).
+// The trigger puts it back to 0 whenever music_search changes, whoever changes it (API, bulk update,
+// import or an outside script).
+try {
+    const tableInfo = db.prepare('PRAGMA table_info(profiles)').all();
+    if (!tableInfo.some((col) => col.name === 'index_music')) {
+        db.exec('ALTER TABLE profiles ADD COLUMN index_music INTEGER NOT NULL DEFAULT 0;');
+        console.log('Added index_music column to profiles table');
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS profiles_reset_index_music
+        AFTER UPDATE OF music_search ON profiles
+        WHEN OLD.music_search IS NOT NEW.music_search
+        BEGIN
+            UPDATE profiles SET index_music = 0 WHERE id = NEW.id;
+        END`);
+    // Replaced by index_music; this table was only ever used by /api/upload-profile
+    db.exec('DROP TABLE IF EXISTS upload_profile_music_cursor');
+} catch (err) {
+    console.error('Migration error (index_music column):', err);
+}
+
 // Migration: cookies — JSON cookie array for cookie-based login
 try {
     const tableInfo = db.prepare('PRAGMA table_info(profiles)').all();
@@ -3232,43 +3254,6 @@ app.post('/api/upload_new_video', async (req, res) => {
 });
 */
 
-// --- Music rotation for /api/upload-profile ---
-// The normal flow picks music_search[i % n] where i is the video's index within one run. This API
-// uploads one file per run, so i is always 0 and it would always get the first song. Keep a
-// per-profile cursor in its own table and hand runSingleProfile a copy of the profile whose
-// music_search holds just the song for this turn. The profiles row and the old flow are untouched.
-db.exec(`CREATE TABLE IF NOT EXISTS upload_profile_music_cursor (
-    profile_id TEXT PRIMARY KEY,
-    next_index INTEGER NOT NULL DEFAULT 0
-)`);
-
-function pickUploadProfileMusic(profile) {
-    const raw = (profile.music_search || '').trim();
-    const list = raw ? raw.split(',').map(s => s.trim()).filter(Boolean) : [];
-    if (list.length <= 1) return { profile, index: 0, total: list.length, song: list[0] || null };
-    const row = db.prepare('SELECT next_index FROM upload_profile_music_cursor WHERE profile_id = ?').get(String(profile.id));
-    const index = (row ? row.next_index : 0) % list.length;
-    return { profile: { ...profile, music_search: list[index] }, index, total: list.length, song: list[index] };
-}
-
-function advanceUploadProfileMusic(profile, pick) {
-    if (!pick || pick.total <= 1) return;
-    const next = (pick.index + 1) % pick.total;
-    db.prepare(`INSERT INTO upload_profile_music_cursor (profile_id, next_index) VALUES (?, ?)
-                ON CONFLICT(profile_id) DO UPDATE SET next_index = excluded.next_index`).run(String(profile.id), next);
-}
-
-// Upload one file with the profile's next song, and move the cursor on only if it was uploaded.
-async function runSingleProfileWithMusicRotation(profile, filePath) {
-    const pick = pickUploadProfileMusic(profile);
-    if (Number(profile.set_music) === 1 && pick.total > 1) {
-        console.log(`[${profile.name}] upload-profile music [Bài ${pick.index + 1}/${pick.total}]: "${pick.song}"`);
-    }
-    const result = await runSingleProfile(pick.profile, false, 0, false, filePath);
-    if (result && result.uploadedCount > 0) advanceUploadProfileMusic(profile, pick);
-    return result;
-}
-
 app.post('/api/upload-profile', async (req, res) => {
     const { profile_name, video_url } = req.body;
 
@@ -3721,7 +3706,7 @@ app.post('/api/upload-profile', async (req, res) => {
                         console.log(`[${currentProfile.name}] Segment ${i + 1} rendered. Uploading immediately...`);
 
                         // Upload this single segment immediately
-                        await runSingleProfileWithMusicRotation(currentProfile, outputFile);
+                        await runSingleProfile(currentProfile, false, 0, false, outputFile);
 
                         console.log(`[${currentProfile.name}] Segment ${i + 1}/${numSegments} upload done.`);
                     }
@@ -3801,7 +3786,7 @@ app.post('/api/upload-profile', async (req, res) => {
 
         // Trigger upload in background AFTER responding
         console.log(`[${currentProfile.name}] Triggering runSingleProfile now...`);
-        runSingleProfileWithMusicRotation(currentProfile, downloadedFilePath)
+        runSingleProfile(currentProfile, false, 0, false, downloadedFilePath)
             .catch(err => console.error(`[${currentProfile.name}] upload-profile upload error:`, err.message));
 
     } catch (error) {
@@ -5576,6 +5561,9 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
 
             log(`Processing video ${i + 1}/${videos.length}: ${videoFileName}`);
 
+            // Song picked from music_search for this video: { index, total }, set when the sound is chosen
+            let musicPick = null;
+
             // Navigate to upload page with active polling
             let initialized = false;
             for (let attempt = 1; attempt <= 3; attempt++) {
@@ -5810,11 +5798,19 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                         // Search for music using profile.music_search instead of clicking Favorites tab
                         const rawMusicSearch = (profile.music_search || '').trim();
                         const musicList = rawMusicSearch ? rawMusicSearch.split(',').map(s => s.trim()).filter(Boolean) : [];
-                        const searchTerm = musicList.length > 0 ? musicList[i % musicList.length] : '';
+                        // Read index_music fresh: the profile object may be older than the last upload
+                        let musicIndex = 0;
+                        if (musicList.length > 0) {
+                            const idxRow = db.prepare('SELECT index_music FROM profiles WHERE id = ?').get(profile.id);
+                            musicIndex = Number(idxRow && idxRow.index_music) || 0;
+                            if (musicIndex < 0 || musicIndex >= musicList.length) musicIndex = 0;
+                            musicPick = { index: musicIndex, total: musicList.length };
+                        }
+                        const searchTerm = musicList.length > 0 ? musicList[musicIndex] : '';
                         if (!searchTerm) {
                             log('WARNING: profile.music_search is empty. Skipping sound edit.');
                         } else {
-                            const musicIndexInfo = musicList.length > 1 ? ` [Bài ${(i % musicList.length) + 1}/${musicList.length}]` : '';
+                            const musicIndexInfo = musicList.length > 1 ? ` [Bài ${musicIndex + 1}/${musicList.length}]` : '';
                             log(`Searching for music${musicIndexInfo}: "${searchTerm}"`);
 
                             // Wait for search input to appear in Sounds panel (no hardcoded wait)
@@ -6422,6 +6418,11 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                         log(`SUCCESS: Deleted ${videoFileName} after upload.`);
                     }
                     uploadedCount++;
+                    if (musicPick) {
+                        const nextIndex = musicPick.index + 1 >= musicPick.total ? 0 : musicPick.index + 1;
+                        db.prepare('UPDATE profiles SET index_music = ? WHERE id = ?').run(nextIndex, profile.id);
+                        log(`index_music: ${musicPick.index} -> ${nextIndex} (${musicPick.total} songs)`);
+                    }
                 } catch (err) {
                     log(`ERROR deleting file: ${err.message}`);
                 }
