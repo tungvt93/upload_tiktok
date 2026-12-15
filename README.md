@@ -4,15 +4,15 @@ Hệ thống quản lý nhiều profile TikTok và tự động hóa quá trình
 
 ## 🚀 Tính năng chính
 - Quản lý đa hồ sơ (Multi-profile) với SQLite.
-- Tự động hóa đăng video bằng Playwright.
+- Tự động hóa đăng video bằng Patchright với Google Chrome.
 - Hỗ trợ Proxy cho từng profile.
 - Giao diện Dashboard cao cấp, phản hồi nhanh.
 - Lưu trữ session (không cần đăng nhập lại nhiều lần).
 
 ## 🛠 Yêu cầu hệ thống
-- **Node.js**: Phiên bản 16 trở lên.
+- **Node.js** 22 hoặc 24 được khuyến nghị. Patchright 1.64.3 yêu cầu Node.js từ phiên bản 20.
 - **npm** hoặc **yarn**.
-- **Trình duyệt Google Chrome** (được cài đặt sẵn hoặc thông qua Playwright).
+- **Google Chrome** cài trên máy để mở profile và đăng video nếu không chọn kernel riêng.
 
 ## 📦 Cài đặt
 
@@ -23,10 +23,13 @@ cd Code_labs
 ```
 
 ### 2. Cài đặt Backend
+
+Khi cập nhật từ bản cũ, chạy lại `npm install` trong thư mục `backend` để nhận đúng phiên bản Patchright.
+
 ```bash
 cd backend
 npm install
-# Cài đặt trình duyệt cho Playwright
+# Chromium cho Douyin và các bài kiểm thử Playwright
 npx playwright install chromium
 ```
 

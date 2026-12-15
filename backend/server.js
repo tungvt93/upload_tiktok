@@ -7,7 +7,6 @@ import Database from 'better-sqlite3';
 import { parseProfilesJson, importProfilesJson } from './profile-json-import.js';
 import { buildProfilesJsonExport } from './profile-json-export.js';
 import { FingerprintGenerator } from 'fingerprint-generator';
-import { FingerprintInjector } from 'fingerprint-injector';
 import { exec, spawn, execSync, execFileSync } from 'child_process';
 import axios from 'axios';
 import {
@@ -56,12 +55,6 @@ import { exportAllProfiles } from '../export_profiles.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-const fingerprintGenerator = new FingerprintGenerator({
-    browsers: [{ name: 'chrome', minVersion: 110 }],
-    operatingSystems: ['windows'],
-    devices: ['desktop'],
-});
 
 const app = express();
 const PORT = 3010;
@@ -358,6 +351,17 @@ try {
     console.error('Migration error (fingerprint columns):', err);
 }
 
+// Stored metadata for custom kernels only. Plain Chrome needs no generator.
+let kernelFingerprintGenerator;
+function generateKernelFingerprint() {
+    kernelFingerprintGenerator ??= new FingerprintGenerator({
+        browsers: [{ name: 'chrome', minVersion: 110 }],
+        operatingSystems: ['windows'],
+        devices: ['desktop'],
+    });
+    return kernelFingerprintGenerator.getFingerprint();
+}
+
 function getOrGenerateFingerprint(profileId) {
     const profile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(profileId);
     if (!profile) return null;
@@ -375,7 +379,7 @@ function getOrGenerateFingerprint(profileId) {
     }
 
     // Generate new fingerprint
-    const generated = fingerprintGenerator.getFingerprint();
+    const generated = generateKernelFingerprint();
     db.prepare('UPDATE profiles SET fingerprint = ? WHERE id = ?').run(JSON.stringify(generated), profileId);
     console.log(`[${profile.name}] Generated and saved new fingerprint`);
     return generated;
@@ -2012,7 +2016,7 @@ app.post('/api/profiles/:id/random-fingerprint', (req, res) => {
     const profile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(profileId);
     if (!profile) return res.status(404).json({ error: 'Profile not found' });
 
-    const generated = fingerprintGenerator.getFingerprint();
+    const generated = generateKernelFingerprint();
     db.prepare('UPDATE profiles SET fingerprint = ?, use_fingerprint = 1 WHERE id = ?').run(JSON.stringify(generated), profileId);
     console.log(`[${profile.name}] Reset/randomized fingerprint`);
     res.json({ success: true, fingerprint: generated });

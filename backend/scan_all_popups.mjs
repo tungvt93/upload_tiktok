@@ -95,7 +95,7 @@ async function scanAndLogPopups(page, label) {
 
 const browser = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
-    args: ['--disable-blink-features=AutomationControlled', '--start-maximized']
+    args: ['--start-maximized']
 });
 
 const page = await browser.newPage();

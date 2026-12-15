@@ -8,7 +8,6 @@ console.log('=== INSPECT HOTMAIL LOGIN FLOW (FULL) ===\n');
 
 const browser = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
-    args: ['--disable-blink-features=AutomationControlled']
 });
 
 const page = await browser.newPage();

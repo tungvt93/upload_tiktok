@@ -66,7 +66,7 @@ export function buildBrowserLaunchOptions(profile, { parseProxy, log, extraArgs 
         headless: false,
         // Keep Chrome's own sandbox on (Playwright adds --no-sandbox unless told otherwise).
         chromiumSandbox: true,
-        args: ['--disable-blink-features=AutomationControlled', ...extraArgs]
+        args: [...extraArgs]
     };
     if (ignoreDefaultArgs.length > 0) options.ignoreDefaultArgs = ignoreDefaultArgs;
     if (viewport !== undefined) options.viewport = viewport;
