@@ -29,6 +29,7 @@ import { chromium as playwrightChromium } from 'playwright';
 import { resolveKernelExecutable, readKernelVersion } from './kernel-manager.js';
 import { isGpmKernel, ensureGpmConfig, validateGpmConfig, applyProxyGeo, writeGpmConfig, gpmLaunchArgs } from './gpm-config.js';
 import { resolveProxyGeo } from './proxy-geo.js';
+import { needsForwarder, startProxyForwarder } from './proxy-forwarder.js';
 
 const DISABLED_VALUES = new Set(['0', 'false', 'off', 'no']);
 
@@ -190,7 +191,19 @@ export async function launchUploadBrowser(userDataDir, profile, { parseProxy, lo
         console.warn(`[browser-launch] kernel not found: "${profile.kernel_path}" — uploading with Chrome`);
     }
     const { chromium } = await import('patchright');
-    return chromium.launchPersistentContext(userDataDir, buildUploadLaunchOptions(profile, { parseProxy, log }));
+    const options = buildUploadLaunchOptions(profile, { parseProxy, log });
+    if (!needsForwarder(options.proxy)) return chromium.launchPersistentContext(userDataDir, options);
+
+    // Chrome must never see the proxy's login request, or it shows its own dialog.
+    const forwarder = await startProxyForwarder(options.proxy);
+    try {
+        const context = await chromium.launchPersistentContext(userDataDir, { ...options, proxy: { server: forwarder.server } });
+        context.once('close', forwarder.close);
+        return context;
+    } catch (err) {
+        forwarder.close();
+        throw err;
+    }
 }
 
 /**
