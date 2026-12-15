@@ -10,7 +10,6 @@ const userDataDir = path.join(PROFILES_DIR, 'test3');
 
 const browser = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
-    args: ['--disable-blink-features=AutomationControlled']
 });
 
 const page = await browser.newPage();

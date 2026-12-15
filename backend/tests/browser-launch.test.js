@@ -44,12 +44,12 @@ test('default list never includes flags that were deliberately kept', () => {
     }
 });
 
-test('buildBrowserLaunchOptions: base shape, sandbox on, ignore list applied', () => {
+test('buildBrowserLaunchOptions: no injected args, sandbox on, ignore list applied', () => {
     delete process.env.STEALTH_IGNORE_DEFAULT_ARGS;
     const opts = buildBrowserLaunchOptions(null, {});
     assert.equal(opts.headless, false);
     assert.equal(opts.chromiumSandbox, true);
-    assert.deepEqual(opts.args, ['--disable-blink-features=AutomationControlled']);
+    assert.deepEqual(opts.args, []);
     assert.deepEqual(opts.ignoreDefaultArgs, [...STEALTH_IGNORE_DEFAULT_ARGS]);
     assert.equal(opts.proxy, undefined);
     assert.equal(opts.viewport, undefined);
@@ -85,7 +85,7 @@ test('buildBrowserLaunchOptions: extraArgs and viewport pass through', () => {
         extraArgs: ['--window-size=1440,900'],
         viewport: { width: 1440, height: 900 }
     });
-    assert.deepEqual(opts.args, ['--disable-blink-features=AutomationControlled', '--window-size=1440,900']);
+    assert.deepEqual(opts.args, ['--window-size=1440,900']);
     assert.deepEqual(opts.viewport, { width: 1440, height: 900 });
 });
 

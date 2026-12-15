@@ -18,7 +18,6 @@ const videoPath = path.join(DUMMY_VIDEOS_DIR, dummyFiles[0]);
 
 const browser = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
-    args: ['--disable-blink-features=AutomationControlled']
 });
 
 const page = await browser.newPage();

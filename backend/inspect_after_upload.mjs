@@ -7,7 +7,6 @@ const avatarImage = '/Users/its/Downloads/23ae2ca55d67413856b923cd3a8288a4~tplv-
 
 const browser = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
-    args: ['--disable-blink-features=AutomationControlled']
 });
 const page = await browser.newPage();
 

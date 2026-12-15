@@ -58,7 +58,7 @@ async function ensureContentPage(page) {
   const userDataDir = path.join(PROFILES_DIR, profile.name);
   const browser = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
-    args: ['--disable-blink-features=AutomationControlled', '--window-size=1440,900'],
+    args: ['--window-size=1440,900'],
     viewport: { width: 1440, height: 900 },
   });
 
