@@ -381,72 +381,24 @@ function getOrGenerateFingerprint(profileId) {
     return generated;
 }
 
-async function applyProfileFingerprint(browserContext, profile) {
+// Only keep custom kernel metadata in sync. Never change the browser's JS environment.
+async function syncKernelFingerprint(profile) {
     try {
-        if (!profile || profile.use_fingerprint === 0) return;
+        if (!profile?.kernel_path || profile.use_fingerprint === 0) return;
+        const kernelExe = resolveKernelExecutable(profile.kernel_path);
+        if (!kernelExe) return;
         const fpData = getOrGenerateFingerprint(profile.id);
         if (!fpData) return;
-
-        // Custom-kernel profiles: the kernel owns the fingerprint, so do NOT layer JS
-        // overrides on top. Align the stored fingerprint to the kernel's Chrome version
-        // (a generator UA of Chrome 121 on a 157 kernel is a giveaway), validate, persist.
-        const kernelExe = resolveKernelExecutable(profile.kernel_path);
-        if (kernelExe) {
-            const kernelVersion = readKernelVersion(kernelExe);
-            const aligned = alignToKernel(fpData, kernelVersion);
-            const { errors, warnings } = validateFingerprint(aligned, { kernelVersion });
-            if (JSON.stringify(aligned) !== JSON.stringify(fpData)) {
-                db.prepare('UPDATE profiles SET fingerprint = ? WHERE id = ?').run(JSON.stringify(aligned), profile.id);
-            }
-            for (const e of errors) console.error(`[${profile.name}] Fingerprint ERROR: ${e}`);
-            for (const w of warnings) console.warn(`[${profile.name}] Fingerprint warning: ${w}`);
-            console.log(`[${profile.name}] Kernel profile (${kernelVersion || 'unknown version'}): JS fingerprint injection skipped`);
-            return;
+        const kernelVersion = readKernelVersion(kernelExe);
+        const aligned = alignToKernel(fpData, kernelVersion);
+        const { errors, warnings } = validateFingerprint(aligned, { kernelVersion });
+        if (JSON.stringify(aligned) !== JSON.stringify(fpData)) {
+            db.prepare('UPDATE profiles SET fingerprint = ? WHERE id = ?').run(JSON.stringify(aligned), profile.id);
         }
-
-        const fp = fpData.fingerprint || fpData;
-        const userAgent = fp.navigator?.userAgent;
-        const hardwareConcurrency = fp.navigator?.hardwareConcurrency || 8;
-        const deviceMemory = fp.navigator?.deviceMemory || 8;
-        const videoCard = fp.videoCard || { vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)' };
-
-        // Inject lightweight stealth & unique hardware fingerprint without touching network/headers/codecs
-        await browserContext.addInitScript(({ ua, concurrency, memory, gpu }) => {
-            // Remove Playwright / Chrome automation flag
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-
-            // Override hardware concurrency & memory
-            if (concurrency) Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => concurrency });
-            if (memory) Object.defineProperty(navigator, 'deviceMemory', { get: () => memory });
-            Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
-
-            // Override WebGL Vendor & Renderer for unique GPU fingerprint per profile
-            try {
-                const getParameterFn = WebGLRenderingContext.prototype.getParameter;
-                WebGLRenderingContext.prototype.getParameter = function (parameter) {
-                    if (parameter === 37445) return gpu.vendor || 'Google Inc. (NVIDIA)';
-                    if (parameter === 37446) return gpu.renderer || 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060)';
-                    return getParameterFn.apply(this, arguments);
-                };
-                if (typeof WebGL2RenderingContext !== 'undefined') {
-                    const getParameter2Fn = WebGL2RenderingContext.prototype.getParameter;
-                    WebGL2RenderingContext.prototype.getParameter = function (parameter) {
-                        if (parameter === 37445) return gpu.vendor || 'Google Inc. (NVIDIA)';
-                        if (parameter === 37446) return gpu.renderer || 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060)';
-                        return getParameter2Fn.apply(this, arguments);
-                    };
-                }
-            } catch (e) {}
-        }, {
-            ua: userAgent,
-            concurrency: hardwareConcurrency,
-            memory: deviceMemory,
-            gpu: videoCard
-        });
-
-        console.log(`[${profile.name}] Applied lightweight fingerprint successfully (GPU: ${videoCard.renderer ? videoCard.renderer.split(' ')[0] : 'Standard'})`);
+        for (const e of errors) console.error(`[${profile.name}] Fingerprint ERROR: ${e}`);
+        for (const w of warnings) console.warn(`[${profile.name}] Fingerprint warning: ${w}`);
     } catch (err) {
-        console.error(`[${profile?.name || 'Profile'}] Failed to apply fingerprint:`, err);
+        console.error(`[${profile?.name || 'Profile'}] Failed to sync kernel fingerprint:`, err);
     }
 }
 
@@ -831,11 +783,9 @@ async function readCookiesFromBrowserProfile(profile) {
         parseProxy,
         log: (msg) => console.log(`[${profile.name}] ${msg}`)
     });
-    // Cookies are read from the profile's on-disk storage, so run headless: no window pops up.
-    browserOptions.headless = true;
     const context = await launchProfileBrowser(userDataDir, profile, browserOptions);
     try {
-        await applyProfileFingerprint(context, profile);
+        await syncKernelFingerprint(profile);
         const page = await context.newPage();
         await page.goto('https://www.tiktok.com', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => null);
         await page.waitForTimeout(3000);
@@ -1989,10 +1939,6 @@ app.patch('/api/profiles/:id', (req, res) => {
         const val = req.body.use_fingerprint ? 1 : 0;
         db.prepare('UPDATE profiles SET use_fingerprint = ? WHERE id = ?').run(val, profileId);
     }
-    if (req.body.use_patchright !== undefined) {
-        const val = req.body.use_patchright ? 1 : 0;
-        db.prepare('UPDATE profiles SET use_patchright = ? WHERE id = ?').run(val, profileId);
-    }
     if (req.body.kernel_path !== undefined) {
         const val = String(req.body.kernel_path || '').trim() || null;
         db.prepare('UPDATE profiles SET kernel_path = ? WHERE id = ?').run(val, profileId);
@@ -2012,13 +1958,13 @@ app.post('/api/profiles/bulk-update', (req, res) => {
         'group_id', 'proxy', 'use_proxy', 'is_scheduled', 'auto_increment_schedule',
         'schedule_interval', 'set_music', 'upload_count', 'channel_ids', 'needs_render',
         'remove_title', 'need_content_check', 'render_video_long', 'render_concat_video',
-        'cookies', 'music_search', 'use_fingerprint', 'use_patchright', 'kernel_path'
+        'cookies', 'music_search', 'use_fingerprint', 'kernel_path'
     ];
 
     const booleanFields = [
         'use_proxy', 'is_scheduled', 'set_music', 'auto_increment_schedule',
         'needs_render', 'remove_title', 'need_content_check', 'render_video_long',
-        'render_concat_video', 'use_fingerprint', 'use_patchright'
+        'render_concat_video', 'use_fingerprint'
     ];
 
     const fieldsToUpdate = [];
@@ -3887,7 +3833,7 @@ app.post('/api/open-profile', async (req, res) => {
         });
 
         const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
-        await applyProfileFingerprint(browser, profile);
+        await syncKernelFingerprint(profile);
         await injectProfileCookies(browser, profile);
         manualBrowsers.set(profileId, browser);
 
@@ -3921,7 +3867,7 @@ async function changeAvatar(profile, avatarImage) {
     const browserOptions = buildBrowserLaunchOptions(profile, { parseProxy });
 
     const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
-    await applyProfileFingerprint(browser, profile);
+    await syncKernelFingerprint(profile);
     await injectProfileCookies(browser, profile);
     avatarChangingProfiles.add(profileId);
     db.prepare("UPDATE profiles SET status = ? WHERE id = ?").run('changing_avatar', profileId);
@@ -4118,7 +4064,7 @@ async function addFavoriteMusic(profile, searchTerm) {
     const browserOptions = buildBrowserLaunchOptions(profile, { parseProxy });
 
     const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
-    await applyProfileFingerprint(browser, profile);
+    await syncKernelFingerprint(profile);
     await injectProfileCookies(browser, profile);
     addingFavoriteMusicProfiles.add(profileId);
     db.prepare("UPDATE profiles SET status = ? WHERE id = ?").run('adding_favorite_music', profileId);
@@ -5512,7 +5458,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
         parseProxy,
         log: (msg) => console.log(`[${profile.name}] ${msg}`)
     });
-    await applyProfileFingerprint(browser, profile);
+    await syncKernelFingerprint(profile);
     await injectProfileCookies(browser, profile);
 
     const log = (msg) => {
@@ -6747,7 +6693,7 @@ async function runEngageSession(profile) {
     const browserOptions = buildBrowserLaunchOptions(profile, { parseProxy, log });
 
     const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
-    await applyProfileFingerprint(browser, profile);
+    await syncKernelFingerprint(profile);
     await injectProfileCookies(browser, profile);
 
     const session = { browser, stop: false, stats: { videosWatched: 0, likes: 0, comments: 0, channelVisits: 0 } };
@@ -7506,7 +7452,7 @@ async function runTikTokLogin(profile) {
     const browserOptions = buildBrowserLaunchOptions(profile, { parseProxy });
 
     const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
-    await applyProfileFingerprint(browser, profile);
+    await syncKernelFingerprint(profile);
     const session = {
         browser,
         stop: false,
@@ -8280,7 +8226,7 @@ app.post('/api/stats/start', async (req, res) => {
       markProfileDone,
       markError,
       isAborted,
-      applyProfileFingerprint,
+      syncKernelFingerprint,
       injectProfileCookies,
       parseProxy
     };

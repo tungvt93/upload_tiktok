@@ -14,7 +14,7 @@ export async function runStatsForProfile(profile, jobId, ctx) {
     markProfileDone,
     markError,
     isAborted,
-    applyProfileFingerprint,
+    syncKernelFingerprint,
     injectProfileCookies,
     parseProxy
   } = ctx;
@@ -31,8 +31,8 @@ export async function runStatsForProfile(profile, jobId, ctx) {
 
     browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
 
-    if (typeof applyProfileFingerprint === 'function') {
-      await applyProfileFingerprint(browser, profile);
+    if (typeof syncKernelFingerprint === 'function') {
+      await syncKernelFingerprint(profile);
     }
     if (typeof injectProfileCookies === 'function') {
       await injectProfileCookies(browser, profile);

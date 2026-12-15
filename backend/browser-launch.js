@@ -25,7 +25,7 @@ export const STEALTH_IGNORE_DEFAULT_ARGS = Object.freeze([
 //   --disable-prompt-on-repost                    → "confirm form resubmission" on reload()/goBack()
 //   --disable-search-engine-choice-screen         → EU search-engine chooser on first load
 
-import { chromium as playwrightChromium } from 'playwright';
+import { chromium } from 'patchright';
 import { resolveKernelExecutable, readKernelVersion } from './kernel-manager.js';
 import { isGpmKernel, ensureGpmConfig, validateGpmConfig, applyProxyGeo, writeGpmConfig, gpmLaunchArgs } from './gpm-config.js';
 import { resolveProxyGeo } from './proxy-geo.js';
@@ -69,7 +69,7 @@ export function buildBrowserLaunchOptions(profile, { parseProxy, log, extraArgs 
         args: ['--disable-blink-features=AutomationControlled', ...extraArgs]
     };
     if (ignoreDefaultArgs.length > 0) options.ignoreDefaultArgs = ignoreDefaultArgs;
-    if (viewport) options.viewport = viewport;
+    if (viewport !== undefined) options.viewport = viewport;
 
     if (profile && profile.proxy && profile.use_proxy !== 0 && typeof parseProxy === 'function') {
         const proxyConfig = parseProxy(profile.proxy);
@@ -83,19 +83,8 @@ export function buildBrowserLaunchOptions(profile, { parseProxy, log, extraArgs 
     return options;
 }
 
-/** A profile runs on Patchright only when its use_patchright flag is explicitly on. */
-export function usesPatchright(profile) {
-    return Boolean(profile) && Number(profile.use_patchright) === 1;
-}
-
-/**
- * Pick the browser engine for a profile.
- * - A profile with a valid kernel_path runs on that custom Chromium via Patchright.
- *   If the kernel is missing it logs a warning and falls back to the options below,
- *   so a bad path never stops uploads.
- * - Patchright otherwise runs on the installed Google Chrome (`channel: 'chrome'`);
- * - Playwright keeps its bundled Chromium.
- */
+// Legacy use_patchright=0 is the schema default on existing profiles.
+// Only a valid custom kernel overrides installed Chrome.
 export function resolveBrowserEngine(profile, options = {}, resolveKernel = resolveKernelExecutable) {
     if (profile && typeof profile.kernel_path === 'string' && profile.kernel_path.trim()) {
         const executablePath = resolveKernel(profile.kernel_path);
@@ -104,10 +93,9 @@ export function resolveBrowserEngine(profile, options = {}, resolveKernel = reso
         }
         console.warn(`[browser-launch] kernel not found: "${profile.kernel_path}" — falling back to default engine`);
     }
-    if (usesPatchright(profile)) {
-        return { engine: 'patchright', options: { ...options, channel: 'chrome' } };
-    }
-    return { engine: 'playwright', options };
+    const chrome = { channel: 'chrome', headless: false, viewport: null, chromiumSandbox: true };
+    if (options.proxy) chrome.proxy = options.proxy;
+    return { engine: 'patchright', options: chrome };
 }
 
 /**
@@ -151,59 +139,30 @@ export async function prepareGpmKernelProfile(engine, options, userDataDir, prof
     }
 }
 
-/**
- * launchPersistentContext() on the engine selected for this profile.
- * Patchright is imported on first use so Playwright-only profiles never load it.
- */
 export async function launchProfileBrowser(userDataDir, profile, browserOptions) {
     const { engine, options } = resolveBrowserEngine(profile, browserOptions);
     const gpmConfig = await prepareGpmKernelProfile(engine, options, userDataDir, profile);
-    const chromium = (engine === 'patchright' || engine === 'kernel')
-        ? (await import('patchright')).chromium
-        : playwrightChromium;
-    const context = await chromium.launchPersistentContext(userDataDir, options);
+    // Installed Chrome must never see the proxy's login request, or it shows its own dialog.
+    const forwarder = engine === 'patchright' && needsForwarder(options.proxy)
+        ? await startProxyForwarder(options.proxy)
+        : null;
+    if (forwarder) options.proxy = { server: forwarder.server };
+    let context;
+    try {
+        context = await chromium.launchPersistentContext(userDataDir, options);
+    } catch (err) {
+        forwarder?.close();
+        throw err;
+    }
+    if (forwarder) context.once('close', forwarder.close);
     if (gpmConfig) await widenGpmWindow(context);
     return context;
 }
 
-/**
- * Options for opening a profile to upload without a custom kernel: installed Chrome with
- * nothing customised (the setup Patchright recommends). Do not add args, userAgent or
- * headers here. The profile's own proxy is the only extra, and only when it is enabled.
- */
-export function buildUploadLaunchOptions(profile, { parseProxy, log } = {}) {
-    const options = { channel: 'chrome', headless: false, viewport: null };
-    const { proxy } = buildBrowserLaunchOptions(profile, { parseProxy, log });
-    if (proxy) options.proxy = proxy;
-    return options;
-}
-
-/**
- * Open a profile for uploading. A profile with a valid kernel_path keeps its kernel and
- * the usual options; every other profile runs on installed Chrome via Patchright,
- * whatever its use_patchright flag says.
- */
-export async function launchUploadBrowser(userDataDir, profile, { parseProxy, log } = {}) {
-    if (resolveKernelExecutable(profile?.kernel_path)) {
-        return launchProfileBrowser(userDataDir, profile, buildBrowserLaunchOptions(profile, { parseProxy, log }));
-    }
-    if (profile?.kernel_path?.trim()) {
-        console.warn(`[browser-launch] kernel not found: "${profile.kernel_path}" — uploading with Chrome`);
-    }
-    const { chromium } = await import('patchright');
-    const options = buildUploadLaunchOptions(profile, { parseProxy, log });
-    if (!needsForwarder(options.proxy)) return chromium.launchPersistentContext(userDataDir, options);
-
-    // Chrome must never see the proxy's login request, or it shows its own dialog.
-    const forwarder = await startProxyForwarder(options.proxy);
-    try {
-        const context = await chromium.launchPersistentContext(userDataDir, { ...options, proxy: { server: forwarder.server } });
-        context.once('close', forwarder.close);
-        return context;
-    } catch (err) {
-        forwarder.close();
-        throw err;
-    }
+// Upload always prefers installed Chrome. A valid custom kernel still takes priority.
+export function launchUploadBrowser(userDataDir, profile, { parseProxy, log } = {}) {
+    return launchProfileBrowser(userDataDir, profile,
+        buildBrowserLaunchOptions(profile, { parseProxy, log }));
 }
 
 /**

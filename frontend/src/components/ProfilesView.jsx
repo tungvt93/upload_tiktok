@@ -158,7 +158,6 @@ const ProfilesView = ({
   updateProfileRemoveTitle,
   updateProfileNeedContentCheck,
   updateProfileUseFingerprint,
-  updateProfileUsePatchright,
   updateProfileKernel,
   resetProfileFingerprint,
   handleSelectAvatar,
@@ -537,7 +536,6 @@ const ProfilesView = ({
         onUpdateRemoveTitle={updateProfileRemoveTitle}
         onUpdateNeedContentCheck={updateProfileNeedContentCheck}
         onUpdateUseFingerprint={updateProfileUseFingerprint}
-        onUpdateUsePatchright={updateProfileUsePatchright}
         onUpdateKernel={updateProfileKernel}
         onResetFingerprint={resetProfileFingerprint}
         onSelectAvatar={handleSelectAvatar}

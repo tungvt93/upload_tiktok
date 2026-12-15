@@ -38,7 +38,6 @@ const BulkEditModal = ({
     render_video_long: { active: false, value: 0 },
     render_concat_video: { active: false, value: 0 },
     use_fingerprint: { active: false, value: 1 },
-    use_patchright: { active: false, value: 1 },
     kernel_path: { active: false, value: '' },
     music_search: { active: false, value: '' }
   });
@@ -440,7 +439,7 @@ const BulkEditModal = ({
                 </select>
               </div>
 
-              {/* Browser Fingerprint */}
+              {/* Đồng bộ fingerprint kernel */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '8px 12px', borderRadius: '8px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', fontWeight: '600', minWidth: '210px', cursor: 'pointer', userSelect: 'none' }}>
                   <input
@@ -450,7 +449,7 @@ const BulkEditModal = ({
                     style={{ cursor: 'pointer' }}
                   />
                   <Fingerprint size={14} color="#3b82f6" />
-                  Browser Fingerprint
+                  Đồng bộ fingerprint kernel
                 </label>
                 <select
                   disabled={!fields.use_fingerprint.active}
@@ -464,30 +463,6 @@ const BulkEditModal = ({
                 </select>
               </div>
 
-              {/* Browser Engine */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '8px 12px', borderRadius: '8px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', fontWeight: '600', minWidth: '210px', cursor: 'pointer', userSelect: 'none' }}>
-                  <input
-                    type="checkbox"
-                    checked={fields.use_patchright.active}
-                    onChange={() => toggleFieldActive('use_patchright')}
-                    style={{ cursor: 'pointer' }}
-                  />
-                  <Fingerprint size={14} color="#8b5cf6" />
-                  Trình duyệt tự động
-                </label>
-                <select
-                  disabled={!fields.use_patchright.active}
-                  className="input input-compact"
-                  style={{ flex: 1, opacity: fields.use_patchright.active ? 1 : 0.4 }}
-                  value={fields.use_patchright.value}
-                  onChange={(e) => updateFieldValue('use_patchright', Number(e.target.value))}
-                >
-                  <option value={1}>Patchright (Google Chrome)</option>
-                  <option value={0}>Playwright (Chromium)</option>
-                </select>
-              </div>
-
               {/* Custom Chromium kernel */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '8px 12px', borderRadius: '8px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', fontWeight: '600', minWidth: '210px', cursor: 'pointer', userSelect: 'none' }}>
@@ -498,7 +473,7 @@ const BulkEditModal = ({
                     style={{ cursor: 'pointer' }}
                   />
                   <ShieldCheck size={14} color="#10b981" />
-                  Kernel Chromium riêng
+                  Trình duyệt
                 </label>
                 <select
                   disabled={!fields.kernel_path.active}
@@ -507,7 +482,7 @@ const BulkEditModal = ({
                   value={fields.kernel_path.value}
                   onChange={(e) => updateFieldValue('kernel_path', e.target.value)}
                 >
-                  <option value="">Mặc định (bỏ kernel riêng)</option>
+                  <option value="">Google Chrome (Patchright) — mặc định</option>
                   {kernels.map((k) => (
                     <option key={k.name} value={k.name}>
                       {k.name}{k.version ? ` — ${k.version}` : ''}

@@ -42,7 +42,6 @@ const EditProfileModal = ({
   onUpdateNeedContentCheck,
   onUpdateRenderVideoLong,
   onUpdateUseFingerprint,
-  onUpdateUsePatchright,
   onUpdateKernel,
   onResetFingerprint,
   onSelectAvatar,
@@ -468,71 +467,51 @@ const EditProfileModal = ({
                 </label>
               </div>
 
-              {/* Browser Fingerprint */}
-              <div style={{ marginBottom: '20px' }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={profile.use_fingerprint !== 0}
-                      onChange={(e) => onUpdateUseFingerprint && onUpdateUseFingerprint(profile.id, e.target.checked)}
-                      style={{ width: '18px', height: '18px', accentColor: 'var(--primary)', cursor: 'pointer' }}
-                    />
-                    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0 }}>
-                      <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: '700' }}>
-                        <Fingerprint size={14} color="#3b82f6" style={{ flexShrink: 0 }} />
-                        Giả lập Vân tay Trình duyệt (Browser Fingerprint)
-                      </span>
-                      <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                        Bật: tự động gán & duy trì vân tay trình duyệt cố định cho profile. Tắt: chạy Chrome mặc định.
-                      </span>
-                    </div>
-                  </label>
-                  {profile.use_fingerprint !== 0 && (
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '6px', paddingTop: '6px', borderTop: '1px dashed rgba(255, 255, 255, 0.1)' }}>
-                      <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                        {profile.fingerprint ? 'Đã có vân tay cố định trong DB' : 'Chưa có vân tay (Sẽ tự tạo khi mở Chrome)'}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => onResetFingerprint && onResetFingerprint(profile.id)}
-                        style={{ padding: '4px 10px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                      >
-                        <RefreshCw size={12} />
-                        Tạo Vân Tay Mới
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Browser Engine */}
-              <div style={{ marginBottom: '20px' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', padding: '10px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
-                  <input
-                    type="checkbox"
-                    checked={profile.use_patchright === 1}
-                    onChange={(e) => onUpdateUsePatchright && onUpdateUsePatchright(profile.id, e.target.checked)}
-                    style={{ width: '18px', height: '18px', accentColor: 'var(--primary)', cursor: 'pointer' }}
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0 }}>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: '700' }}>
-                      <ShieldCheck size={14} color="#8b5cf6" style={{ flexShrink: 0 }} />
-                      Chạy bằng Patchright (Google Chrome)
-                    </span>
-                    <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                      Bật: dùng Patchright với Google Chrome đã cài trên máy. Tắt: dùng Playwright với Chromium đi kèm. Áp dụng từ lần mở trình duyệt tiếp theo.
-                    </span>
+              {profile.kernel_path && (
+                <div style={{ marginBottom: '20px' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={profile.use_fingerprint !== 0}
+                        onChange={(e) => onUpdateUseFingerprint && onUpdateUseFingerprint(profile.id, e.target.checked)}
+                        style={{ width: '18px', height: '18px', accentColor: 'var(--primary)', cursor: 'pointer' }}
+                      />
+                      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0 }}>
+                        <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: '700' }}>
+                          <Fingerprint size={14} color="#3b82f6" style={{ flexShrink: 0 }} />
+                          Đồng bộ fingerprint của kernel riêng
+                        </span>
+                        <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                          Chỉ cập nhật thông tin đã lưu cho kernel riêng. Chrome dùng thông số mặc định.
+                        </span>
+                      </div>
+                    </label>
+                    {profile.use_fingerprint !== 0 && (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '6px', paddingTop: '6px', borderTop: '1px dashed rgba(255, 255, 255, 0.1)' }}>
+                        <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                          {profile.fingerprint ? 'Đã có vân tay cố định trong DB' : 'Chưa có vân tay trong DB'}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => onResetFingerprint && onResetFingerprint(profile.id)}
+                          style={{ padding: '4px 10px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
+                        >
+                          <RefreshCw size={12} />
+                          Tạo Vân Tay Mới
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </label>
-              </div>
+                </div>
+              )}
 
               {/* Custom Chromium kernel */}
               <div style={{ marginBottom: '20px', padding: '10px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: '700', marginBottom: '6px' }}>
                   <ShieldCheck size={14} color="#10b981" style={{ flexShrink: 0 }} />
-                  Kernel Chromium riêng
+                  Trình duyệt
                 </span>
                 <select
                   className="input-field"
@@ -540,7 +519,7 @@ const EditProfileModal = ({
                   onChange={(e) => onUpdateKernel && onUpdateKernel(profile.id, e.target.value)}
                   style={{ width: '100%' }}
                 >
-                  <option value="">Mặc định (Playwright / Patchright ở trên)</option>
+                  <option value="">Google Chrome (Patchright) — mặc định</option>
                   {profile.kernel_path && !kernels.some((k) => k.name === profile.kernel_path) && (
                     <option value={profile.kernel_path}>{profile.kernel_path} (không tìm thấy)</option>
                   )}
@@ -551,7 +530,7 @@ const EditProfileModal = ({
                   ))}
                 </select>
                 <span style={{ display: 'block', fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '6px' }}>
-                  Đặt kernel trong thư mục <code>kernels/</code>, hoặc chọn core GPM (<code>gpm_browser_chromium_core_*</code>, tự nhận từ GPM Login; tool sẽ tạo cấu hình fingerprint GPM cho profile). Khi chọn, profile chạy bằng kernel này (ưu tiên hơn tuỳ chọn Patchright); nếu kernel không tìm thấy sẽ tự quay về engine mặc định. Áp dụng từ lần mở trình duyệt tiếp theo.
+                  Mặc định dùng Google Chrome đã cài trên máy qua Patchright. Nếu không tìm thấy kernel đã chọn, ứng dụng sẽ mở Google Chrome.
                 </span>
               </div>
             </div>
