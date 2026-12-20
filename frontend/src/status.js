@@ -6,6 +6,7 @@ export const STATUS_LABELS = {
   idle: 'Idle',
   uploading: 'Uploading',
   logging_in: 'Logging In',
+  login_queued: 'Chờ login',
   engaging: 'Engaging',
   changing_avatar: 'Changing Avatar',
   adding_favorite_music: 'Adding Music',
@@ -18,6 +19,7 @@ export const getStatusColor = (status = 'idle') => {
   switch (status) {
     case 'uploading': return 'var(--accent)';
     case 'logging_in': return 'var(--success)';
+    case 'login_queued': return 'var(--warning)';
     case 'engaging': return 'var(--status-engage)';
     case 'changing_avatar': return 'var(--status-avatar)';
     case 'adding_favorite_music': return 'var(--status-music-active)';

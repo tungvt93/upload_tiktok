@@ -697,6 +697,15 @@ button {
   cursor: not-allowed;
 }
 
+/* Bulk "Login" button: sits right before "Chạy đã chọn" and takes the auto margin */
+.btn-run--login {
+  background: var(--success);
+}
+
+.btn-run--login + .btn-run {
+  margin-left: 0;
+}
+
 /* ---------- Buttons ---------- */
 .btn {
   padding: 10px 20px;

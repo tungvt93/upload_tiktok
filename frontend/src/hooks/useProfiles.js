@@ -57,6 +57,7 @@ const useProfiles = () => {
   const [isStatsModalOpen, setIsStatsModalOpen] = useState(false);
   const [statsProfileIds,  setStatsProfileIds]  = useState([]);
   const [isBulkEditModalOpen, setIsBulkEditModalOpen] = useState(false);
+  const [isSetProxyModalOpen, setIsSetProxyModalOpen] = useState(false);
   const [editingProfileId, setEditingProfileId] = useState(null);
   const [batchStatus, setBatchStatus] = useState(null);
 
@@ -139,7 +140,7 @@ const useProfiles = () => {
       setLoggingInProfiles(prev => {
         const next = new Set(prev);
         newProfiles.forEach(p => {
-          if (p.status === 'logging_in') next.add(p.id);
+          if (p.status === 'logging_in' || p.status === 'login_queued') next.add(p.id);
           else next.delete(p.id);
         });
         return next;
@@ -560,23 +561,40 @@ const useProfiles = () => {
     }
     const missing = profileIds.filter(id => {
       const p = profiles.find(pr => pr.id === id);
-      return !p || (!p.cookies && (!p.email || !p.pass));
+      return !p || (!p.cookies && (!(p.account_id || p.email) || !p.pass));
     });
     if (missing.length > 0) {
-      setMessage({ type: 'error', text: `${missing.length} profile thiếu cookies hoặc email/password (cần Import CSV trước).` });
+      setMessage({ type: 'error', text: `${missing.length} profile thiếu cookies hoặc id/password (cần Import CSV trước).` });
       return;
     }
-    setMessage({ type: 'success', text: `Bắt đầu Login cho ${profileIds.length} profile...` });
-    for (const pid of profileIds) {
-      if (loggingInProfiles.has(pid)) continue;
-      try {
-        await axios.post('/api/login-tiktok', { profileId: pid });
-        setLoggingInProfiles(prev => new Set([...prev, pid]));
-      } catch (err) {
-        setMessage({ type: 'error', text: `Lỗi login profile ${pid}: ${err.response?.data?.error || err.message}` });
-      }
+    // The backend queues them and opens at most `maxConcurrency` browsers at a time.
+    try {
+      const res = await axios.post('/api/login-tiktok/bulk', { profileIds });
+      const { queued, skipped = [], maxConcurrency } = res.data || {};
+      const skippedText = skipped.length > 0
+        ? ` Bỏ qua ${skipped.length}: ${skipped.slice(0, 3).map(s => `${s.name || s.id} (${s.reason})`).join(', ')}${skipped.length > 3 ? '…' : ''}`
+        : '';
+      setMessage({
+        type: queued > 0 ? 'success' : 'error',
+        text: `Đã xếp hàng login ${queued} profile, chạy tối đa ${maxConcurrency} cùng lúc.${skippedText}`
+      });
+      fetchData();
+    } catch (err) {
+      setMessage({ type: 'error', text: err.response?.data?.error || 'Lỗi khi bắt đầu login hàng loạt' });
     }
     setTimeout(() => setMessage(null), 6000);
+  };
+
+  const stopBulkLogin = async () => {
+    try {
+      const res = await axios.post('/api/login-tiktok/bulk/stop');
+      const { dropped = 0, stopping = 0 } = res.data || {};
+      setMessage({ type: 'success', text: `Đã huỷ ${dropped} profile đang chờ, đang dừng ${stopping} profile đang login.` });
+      fetchData();
+    } catch (err) {
+      setMessage({ type: 'error', text: err.response?.data?.error || 'Lỗi khi dừng login hàng loạt' });
+    }
+    setTimeout(() => setMessage(null), 5000);
   };
 
   const clearTrash = async () => {
@@ -766,6 +784,48 @@ const useProfiles = () => {
 
   const closeBulkEditModal = () => setIsBulkEditModalOpen(false);
 
+  const openSetProxyModal = () => {
+    if (selectedForRun.size === 0) {
+      setMessage({ type: 'error', text: 'Vui lòng chọn ít nhất một profile để set proxy.' });
+      setTimeout(() => setMessage(null), 3000);
+      return;
+    }
+    setIsSetProxyModalOpen(true);
+  };
+
+  const closeSetProxyModal = () => setIsSetProxyModalOpen(false);
+
+  // Distribute the proxy list over the selected profiles round-robin
+  // (profile i gets proxies[i % n]), then send one bulk-update per distinct proxy.
+  const applyProxiesToSelected = async (proxies) => {
+    const profileIds = Array.from(selectedForRun);
+    const list = (proxies || []).map((p) => p.trim()).filter(Boolean);
+    if (profileIds.length === 0 || list.length === 0) return;
+
+    const byProxy = new Map();
+    profileIds.forEach((id, i) => {
+      const proxy = list[i % list.length];
+      if (!byProxy.has(proxy)) byProxy.set(proxy, []);
+      byProxy.get(proxy).push(id);
+    });
+
+    try {
+      await Promise.all(
+        [...byProxy.entries()].map(([proxy, ids]) =>
+          axios.post('/api/profiles/bulk-update', { profileIds: ids, updates: { proxy } })
+        )
+      );
+      setMessage({ type: 'success', text: `Đã set ${list.length} proxy cho ${profileIds.length} profile.` });
+      setTimeout(() => setMessage(null), 3000);
+      fetchData();
+      closeSetProxyModal();
+    } catch (err) {
+      console.error(err);
+      setMessage({ type: 'error', text: err.response?.data?.error || 'Lỗi set proxy hàng loạt.' });
+      setTimeout(() => setMessage(null), 3000);
+    }
+  };
+
   const updateProfilesBulk = async (updates) => {
     const profileIds = Array.from(selectedForRun);
     if (profileIds.length === 0) return;
@@ -794,6 +854,16 @@ const useProfiles = () => {
   const updateProfileProxy = async (id, proxy) => {
     try {
       await axios.patch(`/api/profiles/${id}`, { proxy });
+      fetchData();
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  // Account fields stored on the profile: recovery_email, two_fa
+  const updateProfileAccountField = async (id, field, value) => {
+    try {
+      await axios.patch(`/api/profiles/${id}`, { [field]: value });
       fetchData();
     } catch (err) {
       console.error(err);
@@ -1461,6 +1531,7 @@ const useProfiles = () => {
     startLoginTikTok,
     stopLoginTikTok,
     startBulkLogin,
+    stopBulkLogin,
     clearTrash,
     clearDebugFiles,
     handleExportProfilesJson,
@@ -1476,8 +1547,13 @@ const useProfiles = () => {
     openBulkEditModal,
     closeBulkEditModal,
     updateProfilesBulk,
+    isSetProxyModalOpen,
+    openSetProxyModal,
+    closeSetProxyModal,
+    applyProxiesToSelected,
     updateProfileFolder,
     updateProfileProxy,
+    updateProfileAccountField,
     updateProfileUseProxy,
     updateProfileChannelIds,
     updateProfileName,

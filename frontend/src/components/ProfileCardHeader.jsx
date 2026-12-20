@@ -61,7 +61,19 @@ const ProfileCardHeader = ({
         </div>
       ) : (
         <div className="table-name">
-          <span className="table-name-text">{profile.name}</span>
+          <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+            <span className="table-name-text">{profile.name}</span>
+            {(profile.recovery_email || profile.two_fa) && (
+              <span
+                style={{ fontSize: '0.68rem', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                title={profile.recovery_email ? `Mail khôi phục: ${profile.recovery_email}` : undefined}
+              >
+                {profile.recovery_email && `KP: ${profile.recovery_email}`}
+                {profile.recovery_email && profile.two_fa && ' · '}
+                {profile.two_fa && '2FA ✓'}
+              </span>
+            )}
+          </div>
           <button
             type="button"
             className="icon-btn"

@@ -51,6 +51,7 @@ import { isSsmaMode, normalizeBrowserMode, needsCookieSeed, markCookiesSeeded, o
 import { resolveKernelExecutable, readKernelVersion, listKernels } from './kernel-manager.js';
 import { alignToKernel, validateFingerprint } from './fingerprint.js';
 import { resolveDouyinVideoUrls, isDouyinVideoUrl, isDouyinNoteUrl, extractDouyinVideoId } from './douyin-resolver.js';
+import { loginTikTokAccount } from './tiktok-login-flow.js';
 import { randomUUID } from 'node:crypto';
 import { exportAllProfiles } from '../export_profiles.js';
 
@@ -306,11 +307,14 @@ try {
 }
 
 // Migration: account_id, pass, email, pass_email — CSV import fields
+// recovery_email: mail khôi phục của email login (email); two_fa: mã 2FA của tài khoản
 const csvImportFields = [
     { name: 'account_id', type: 'TEXT' },
     { name: 'pass', type: 'TEXT' },
     { name: 'email', type: 'TEXT' },
     { name: 'pass_email', type: 'TEXT' },
+    { name: 'recovery_email', type: 'TEXT' },
+    { name: 'two_fa', type: 'TEXT' },
 ];
 for (const field of csvImportFields) {
     try {
@@ -523,8 +527,8 @@ if (!getConfig('clipboardQueueConcurrency', null)) setConfig('clipboardQueueConc
 console.log(`[Clipboard Queue] x-api-key for mobile app: ${getConfig('clipboardApiKey')}`);
 
 // Cleanup: Reset any stuck profiles to "idle" on startup
-db.prepare("UPDATE profiles SET status = 'idle' WHERE status IN ('uploading', 'logging_in', 'changing_avatar', 'adding_favorite_music')").run();
-console.log('Reset stuck profiles (uploading, logging_in, changing_avatar, adding_favorite_music) to idle');
+db.prepare("UPDATE profiles SET status = 'idle' WHERE status IN ('uploading', 'logging_in', 'login_queued', 'changing_avatar', 'adding_favorite_music')").run();
+console.log('Reset stuck profiles (uploading, logging_in, login_queued, changing_avatar, adding_favorite_music) to idle');
 
 function normalizeGroupId(value) {
     if (value === undefined) return undefined;
@@ -1908,7 +1912,7 @@ app.get('/api/kernels', (req, res) => {
 });
 
 app.patch('/api/profiles/:id', (req, res) => {
-    const { name, video_folder, proxy, use_proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video } = req.body;
+    const { name, video_folder, proxy, recovery_email, two_fa, use_proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video } = req.body;
     const profileId = req.params.id;
 
     // Check if profile exists
@@ -1961,6 +1965,14 @@ app.patch('/api/profiles/:id', (req, res) => {
     }
     if (proxy !== undefined) {
         db.prepare('UPDATE profiles SET proxy = ? WHERE id = ?').run(proxy, profileId);
+    }
+    if (recovery_email !== undefined) {
+        const val = typeof recovery_email === 'string' ? recovery_email.trim() || null : null;
+        db.prepare('UPDATE profiles SET recovery_email = ? WHERE id = ?').run(val, profileId);
+    }
+    if (two_fa !== undefined) {
+        const val = typeof two_fa === 'string' ? two_fa.trim() || null : null;
+        db.prepare('UPDATE profiles SET two_fa = ? WHERE id = ?').run(val, profileId);
     }
     if (use_proxy !== undefined || req.body.use_proxy !== undefined) {
         const targetVal = use_proxy !== undefined ? use_proxy : req.body.use_proxy;
@@ -2041,7 +2053,7 @@ app.post('/api/profiles/bulk-update', (req, res) => {
     }
 
     const allowedFields = [
-        'group_id', 'proxy', 'use_proxy', 'is_scheduled', 'auto_increment_schedule',
+        'group_id', 'proxy', 'recovery_email', 'two_fa', 'use_proxy', 'is_scheduled', 'auto_increment_schedule',
         'schedule_interval', 'set_music', 'upload_count', 'channel_ids', 'needs_render',
         'remove_title', 'need_content_check', 'render_video_long', 'render_concat_video',
         'cookies', 'music_search', 'use_fingerprint', 'kernel_path'
@@ -6611,12 +6623,8 @@ app.post('/api/login-tiktok', async (req, res) => {
     if (engagingProfiles.has(profileId)) {
         return res.status(400).json({ error: 'Profile is currently engaging' });
     }
-    if (loggingInProfiles.has(profileId)) {
-        return res.status(400).json({ error: 'Profile is already in login process' });
-    }
-    if (!profile.cookies && (!profile.email || !profile.pass)) {
-        return res.status(400).json({ error: 'Profile has no cookies or email/password. Import CSV first.' });
-    }
+    const reason = loginBlockReason(profile);
+    if (reason) return res.status(400).json({ error: reason });
 
     // Start login session in background
     runTikTokLogin(profile).catch(err =>
@@ -6626,10 +6634,101 @@ app.post('/api/login-tiktok', async (req, res) => {
     res.json({ status: 'started', profile: profile.name });
 });
 
+// Why this profile cannot start a login right now (null = it can).
+function loginBlockReason(profile) {
+    const id = profile.id;
+    if (runningProfiles.has(id) || processingProfiles.has(id)) return 'Profile is currently running upload automation or processing a video';
+    if (engagingProfiles.has(id)) return 'Profile is currently engaging';
+    if (loggingInProfiles.has(id) || loginQueue.active.has(id)) return 'Profile is already in login process';
+    const hasCredentials = (profile.account_id || profile.email) && profile.pass;
+    if (!profile.cookies && !hasCredentials) return 'Profile has no cookies or id/password. Import CSV first.';
+    return null;
+}
+
+// Bulk login queue: at most `maxConcurrency` (Settings) browsers log in at once;
+// each finished login (browser closed) starts the next queued profile.
+const loginQueue = { pending: [], active: new Set() };
+
+function pumpLoginQueue() {
+    const max = Math.max(1, Number(getConfig('maxConcurrency', 2)) || 1);
+    while (loginQueue.active.size < max && loginQueue.pending.length > 0) {
+        const id = loginQueue.pending.shift();
+        const profile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(id);
+        const reason = profile ? loginBlockReason(profile) : 'Profile not found';
+        if (reason) {
+            console.warn(`[LoginQueue] skip ${profile?.name || id}: ${reason}`);
+            db.prepare("UPDATE profiles SET status = 'idle' WHERE id = ? AND status = 'login_queued'").run(id);
+            continue;
+        }
+        loginQueue.active.add(id);
+        console.log(`[LoginQueue] start ${profile.name} (${loginQueue.active.size}/${max} running, ${loginQueue.pending.length} waiting)`);
+        runTikTokLogin(profile)
+            .catch(err => console.error(`[${profile.name}] Login session error:`, err))
+            .finally(() => {
+                loginQueue.active.delete(id);
+                // Launch failures leave the queued status behind.
+                db.prepare("UPDATE profiles SET status = 'idle' WHERE id = ? AND status = 'login_queued'").run(id);
+                pumpLoginQueue();
+            });
+    }
+}
+
+// POST /api/login-tiktok/bulk — queue logins for many profiles (runs maxConcurrency at a time)
+app.post('/api/login-tiktok/bulk', (req, res) => {
+    const { profileIds } = req.body || {};
+    if (!Array.isArray(profileIds) || profileIds.length === 0) {
+        return res.status(400).json({ error: 'profileIds array is required' });
+    }
+    const queued = [];
+    const skipped = [];
+    for (const id of profileIds) {
+        const profile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(id);
+        if (!profile) { skipped.push({ id, reason: 'Profile not found' }); continue; }
+        if (loginQueue.pending.includes(id)) { skipped.push({ id, name: profile.name, reason: 'Already queued' }); continue; }
+        const reason = loginBlockReason(profile);
+        if (reason) { skipped.push({ id, name: profile.name, reason }); continue; }
+        loginQueue.pending.push(id);
+        db.prepare("UPDATE profiles SET status = 'login_queued' WHERE id = ?").run(id);
+        queued.push(id);
+    }
+    pumpLoginQueue();
+    res.json({
+        queued: queued.length,
+        skipped,
+        maxConcurrency: Math.max(1, Number(getConfig('maxConcurrency', 2)) || 1)
+    });
+});
+
+// POST /api/login-tiktok/bulk/stop — drop the waiting profiles and stop the running logins
+app.post('/api/login-tiktok/bulk/stop', (req, res) => {
+    const dropped = loginQueue.pending.splice(0);
+    for (const id of dropped) {
+        db.prepare("UPDATE profiles SET status = 'idle' WHERE id = ? AND status = 'login_queued'").run(id);
+    }
+    let stopping = 0;
+    for (const id of loginQueue.active) {
+        const session = loggingInProfiles.get(id);
+        if (session) { session.stop = true; stopping += 1; }
+    }
+    res.json({ dropped: dropped.length, stopping });
+});
+
+// GET /api/login-tiktok/bulk/status — queue state
+app.get('/api/login-tiktok/bulk/status', (req, res) => {
+    res.json({ pending: [...loginQueue.pending], active: [...loginQueue.active] });
+});
+
 // POST /api/login-tiktok/stop — Stop login session
 app.post('/api/login-tiktok/stop', async (req, res) => {
     const { profileId } = req.body;
     if (!profileId) return res.status(400).json({ error: 'profileId is required' });
+
+    const queuedIdx = loginQueue.pending.indexOf(profileId);
+    if (queuedIdx !== -1) {
+        loginQueue.pending.splice(queuedIdx, 1);
+        db.prepare("UPDATE profiles SET status = 'idle' WHERE id = ? AND status = 'login_queued'").run(profileId);
+        return res.json({ status: 'dequeued', message: 'Removed from the login queue' });
+    }
 
     const session = loggingInProfiles.get(profileId);
     if (!session) {
@@ -7180,362 +7279,6 @@ async function engageDismissPopups(page, log) {
 // LOGIN TIKTOK SESSION
 // =============================================
 
-async function retrieveVerificationCode(browser, profile, log, triedCodes = new Set()) {
-    const emailPage = await browser.newPage();
-    try {
-        // Navigate to Outlook Web Access — will redirect to Microsoft login if needed
-        await emailPage.goto('https://outlook.office.com/mail/', {
-            waitUntil: 'domcontentloaded',
-            timeout: 30000
-        });
-        await emailPage.waitForTimeout(5000);
-
-        const currentUrl = emailPage.url();
-        log(`Hotmail tab URL: ${currentUrl}`);
-
-        // Check if already logged into Hotmail
-        const isLoggedIn = await emailPage.evaluate(() => {
-            const body = (document.body.innerText || '');
-            return body.includes('Inbox') || body.includes('Hộp thư đến')
-                || !!document.querySelector('[aria-label="Inbox"], [title="Inbox"], [data-app-section="MailModule"]');
-        }).catch(() => false);
-
-        if (!isLoggedIn) {
-            log('Hotmail not logged in. Signing in...');
-
-            // Find email input
-            const emailSelectors = [
-                'input[type="email"]',
-                'input[name="loginfmt"]',
-                'input[placeholder*="email" i]',
-                'input[placeholder*="Email"]',
-                'input#i0116',
-            ];
-
-            let emailField = null;
-            for (const sel of emailSelectors) {
-                emailField = await emailPage.waitForSelector(sel, { timeout: 8000, state: 'visible' }).catch(() => null);
-                if (emailField) break;
-            }
-
-            if (!emailField) {
-                const allInputs = await emailPage.$$('input:visible');
-                for (const input of allInputs) {
-                    const type = await input.getAttribute('type').catch(() => 'text');
-                    if (type !== 'password' && type !== 'hidden' && type !== 'submit' && type !== 'checkbox') {
-                        emailField = input;
-                        break;
-                    }
-                }
-            }
-
-            if (!emailField) throw new Error('Could not find Hotmail email input');
-            await emailField.click();
-            await emailField.fill(profile.email);
-            log('Hotmail: email entered');
-
-            // Click Next
-            await emailPage.waitForTimeout(500);
-            const nextBtn = await emailPage.waitForSelector(
-                'input[type="submit"], button[type="submit"], #idSIButton9',
-                { timeout: 5000 }
-            ).catch(() => null);
-            if (nextBtn) {
-                await nextBtn.click();
-                log('Hotmail: clicked Next');
-            }
-
-            // Wait for page transition — MS redirects after email
-            // After email, Microsoft may show different UIs depending on the account:
-            //   Variant A: "Use your password" link is visible directly
-            //   Variant B: "Verify your email" screen with "Use your password" link
-            //   Variant C: "Other ways to sign in" must be clicked first, then "Use your password" appears
-            //   Variant D: "Other ways to sign in" then "Password" option then password field
-            await emailPage.waitForTimeout(4000);
-            const afterNextUrl = emailPage.url();
-            log(`Hotmail: after Next URL = ${afterNextUrl}`);
-
-            // Check if already redirected to inbox (auto-login via session cookie)
-            if (afterNextUrl.includes('/mail') && afterNextUrl.includes('outlook.live.com')) {
-                log('Hotmail: auto-login detected, already on inbox. Skipping password...');
-            } else {
-
-            // --- STEP A: Handle "Other ways to sign in" if present ---
-            // Some MS login variants hide the password option behind this link
-            const otherWaysSelectors = [
-                ':text("Other ways to sign in")',
-                ':text-matches("other ways to sign", "i")',
-                ':text-matches("other ways to sign in", "i")',
-                'a:has-text("Other ways to sign")',
-                'span:has-text("Other ways to sign")',
-                'button:has-text("Other ways to sign")',
-            ];
-            for (const sel of otherWaysSelectors) {
-                const otherWaysBtn = await emailPage.$(sel);
-                if (otherWaysBtn && await otherWaysBtn.isVisible().catch(() => false)) {
-                    await otherWaysBtn.click();
-                    log(`Hotmail: clicked "Other ways to sign in" via ${sel}`);
-                    await emailPage.waitForTimeout(3000);
-                    break;
-                }
-            }
-
-            // --- STEP B: Click "Use your password" or "Password" option ---
-            // After "Other ways to sign in" (or directly), find and click the password option
-            const usePwSelectors = [
-                ':text("Use your password")',
-                ':text("use your password")',
-                ':text("Password")',
-                'a:has-text("password"), button:has-text("password")',
-                'span:has-text("Use your password")',
-                'span:has-text("Password")',
-                '#aadTile, #aadTileTitle',
-            ];
-            for (const sel of usePwSelectors) {
-                const usePwBtn = await emailPage.$(sel);
-                if (usePwBtn && await usePwBtn.isVisible().catch(() => false)) {
-                    await usePwBtn.click();
-                    log(`Hotmail: clicked "Use your password" via ${sel}`);
-                    await emailPage.waitForTimeout(3000);
-                    break;
-                }
-            }
-
-            // --- STEP C: Handle password entry ---
-            // But first check if auto-login redirected us away from login page
-            const afterPwWaitUrl = emailPage.url();
-            if (!afterPwWaitUrl.includes('login') && !afterPwWaitUrl.includes('live.com')) {
-                log('Hotmail: auto-login detected (already on inbox). Skipping password...');
-            } else {
-                // Wait for password field — MS Fluent UI may use #passwordEntry or #i0118
-                let passField = await emailPage.waitForSelector(
-                    'input[type="password"]:visible, input#passwordEntry:visible, input#i0118:visible',
-                    { timeout: 20000 }
-                ).catch(() => null);
-
-                if (passField && profile.pass_email) {
-                    await passField.click();
-                    await passField.fill(profile.pass_email);
-                    log('Hotmail: password entered');
-
-                    await emailPage.waitForTimeout(500);
-                    // Submit button — Fluent UI <button>Next</button> may not have type="submit"
-                    const signInBtn = await emailPage.waitForSelector(
-                        'input[type="submit"]:visible, button[type="submit"]:visible, #idSIButton9, button:has-text("Next"):visible, button:has-text("Sign in"):visible',
-                        { timeout: 8000 }
-                    ).catch(() => null);
-                    if (signInBtn) {
-                        await signInBtn.click();
-                        log('Hotmail: clicked Sign in');
-                    }
-
-                    await emailPage.waitForTimeout(5000);
-                    log(`Hotmail: after sign-in URL = ${emailPage.url()}`);
-
-                    // Dismiss "Stay signed in?" if present
-                    const stayBtn = await emailPage.waitForSelector(
-                        'input[type="submit"]:visible, button[type="submit"]:visible, #idSIButton9, button:has-text("Yes"):visible',
-                        { timeout: 5000 }
-                    ).catch(() => null);
-                    if (stayBtn) {
-                        await stayBtn.click();
-                        log('Hotmail: dismissed "Stay signed in?" prompt');
-                        await emailPage.waitForTimeout(3000);
-                    }
-                } else if (passField && !profile.pass_email) {
-                    log('Hotmail: password field found but no pass_email set. Waiting 60s for manual login...');
-                    await emailPage.waitForTimeout(60000);
-                } else {
-                    // Check if we're already redirected to inbox (auto-login via session cookie)
-                    const currentPwUrl = emailPage.url();
-                    if (!currentPwUrl.includes('login') && !currentPwUrl.includes('live.com')) {
-                        log('Hotmail: password field not needed, already on inbox.');
-                    } else {
-                        // Debug: log all input elements on the page
-                        const debugInfo = await emailPage.evaluate(() => {
-                            const inputs = document.querySelectorAll('input');
-                            const info = [];
-                            for (const inp of inputs) {
-                                if (inp.type === 'hidden' || inp.type === 'submit') continue;
-                                info.push({
-                                    type: inp.type,
-                                    name: inp.getAttribute('name') || '',
-                                    id: inp.id || '',
-                                    placeholder: inp.getAttribute('placeholder') || '',
-                                    visible: inp.offsetParent !== null
-                                });
-                            }
-                            return info;
-                        }).catch(() => []);
-                        log(`Hotmail: debug inputs found: ${JSON.stringify(debugInfo)}`);
-
-                        // Also log visible buttons to help debug
-                        const debugBtns = await emailPage.evaluate(() => {
-                            const buttons = document.querySelectorAll('button, input[type="submit"]');
-                            const info = [];
-                            for (const b of buttons) {
-                                if (b.offsetParent !== null) {
-                                    info.push({ tag: b.tagName, id: b.id || '', text: (b.innerText || b.value || '').substring(0, 60).trim() });
-                                }
-                            }
-                            return info;
-                        }).catch(() => []);
-                        log(`Hotmail: debug visible buttons: ${JSON.stringify(debugBtns)}`);
-
-                        log('Hotmail: password field not found. Waiting 60s for manual login...');
-                        await emailPage.waitForTimeout(60000);
-                    }
-                }
-            }
-
-            } // end else (not auto-login)
-
-            log('Hotmail: sign-in step completed');
-        } else {
-            log('Hotmail: already logged in');
-        }
-
-        // Ensure we're on the inbox page after login
-        const finalUrl = emailPage.url();
-        if (!finalUrl.includes('/mail') && !finalUrl.includes('outlook.live.com')) {
-            log(`Redirecting to inbox from: ${finalUrl}`);
-            await emailPage.goto('https://outlook.live.com/mail/', {
-                waitUntil: 'domcontentloaded',
-                timeout: 20000
-            }).catch(() => null);
-            await emailPage.waitForTimeout(5000);
-        }
-
-        // Poll inbox for TikTok verification email
-        log('Polling Hotmail inbox for TikTok verification email...');
-        const maxPollTime = 2 * 60 * 1000;
-        const pollStart = Date.now();
-        const processedEmails = new Set();  // email text fingerprints already checked
-
-        while (Date.now() - pollStart < maxPollTime) {
-            // Reload inbox to get latest emails
-            await emailPage.reload({ waitUntil: 'domcontentloaded' }).catch(() => null);
-            await emailPage.waitForTimeout(3000);
-
-            // Collect text fingerprints of all TikTok emails currently in inbox
-            const emailIds = await emailPage.evaluate(() => {
-                const results = [];
-                const allElements = document.querySelectorAll(
-                    'div[role="option"], div[role="link"], div[class*="row"], ' +
-                    'div[class*="message"], div[class*="item"], span[class*="subject"]'
-                );
-                for (const el of allElements) {
-                    const text = (el.innerText || el.getAttribute('aria-label') || el.textContent || '').toLowerCase();
-                    if (text.includes('tiktok') || text.includes('tik tok')
-                        || text.includes('verification code') || text.includes('security code')
-                        || text.includes('login code') || text.includes('sign-in code')
-                        || text.includes('mã xác minh')) {
-                        // Use first 100 chars as fingerprint (subject + sender, skip relative timestamps)
-                        results.push(text.substring(0, 100).replace(/\d+m(?:in)?\s*ago|just now|\d+:\d+\s*[ap]m/gi, ''));
-                    }
-                }
-                return results;
-            }).catch(() => []);
-
-            if (emailIds.length > 0) {
-                log(`Found ${emailIds.length} TikTok email(s) in inbox`);
-
-                // Try each unprocessed email, newest first
-                for (let i = 0; i < emailIds.length; i++) {
-                    const emailFingerprint = emailIds[i];
-                    if (processedEmails.has(emailFingerprint)) {
-                        log(`Email #${i + 1} already processed, skipping...`);
-                        continue;
-                    }
-                    processedEmails.add(emailFingerprint);
-
-                    // Click this specific email by index
-                    const clicked = await emailPage.evaluate((index) => {
-                        const allElements = document.querySelectorAll(
-                            'div[role="option"], div[role="link"], div[class*="row"], ' +
-                            'div[class*="message"], div[class*="item"], span[class*="subject"]'
-                        );
-                        const matches = [];
-                        for (const el of allElements) {
-                            const text = (el.innerText || el.getAttribute('aria-label') || el.textContent || '').toLowerCase();
-                            if (text.includes('tiktok') || text.includes('tik tok')
-                                || text.includes('verification code') || text.includes('security code')
-                                || text.includes('login code') || text.includes('sign-in code')
-                                || text.includes('mã xác minh')) {
-                                matches.push(el);
-                            }
-                        }
-                        if (index < matches.length) {
-                            const clickTarget = matches[index].closest('[role="option"], [role="link"], div[class*="row"], div[class*="message"]') || matches[index];
-                            clickTarget.click();
-                            return true;
-                        }
-                        return false;
-                    }, i).catch(() => false);
-
-                    if (!clicked) continue;
-
-                    log(`Opened TikTok email #${i + 1}, extracting code...`);
-                    await emailPage.waitForTimeout(5000);
-
-                    const code = await emailPage.evaluate(() => {
-                        const body = (document.body.innerText || '').replace(/\s+/g, ' ');
-                        const patterns = [
-                            /\b(\d{6})\b/,
-                            /\b(\d{5})\b/,
-                            /\b(\d{4})\b/,
-                            /code[:\s]*(\d{4,6})/i,
-                            /(\d{4,6})\s*(?:is|your|security|verification)/i,
-                            /verif[yi].{0,20}?(\d{4,6})/i,
-                        ];
-                        for (const pattern of patterns) {
-                            const match = body.match(pattern);
-                            if (match && match[1]) {
-                                const code = match[1];
-                                const blocked = ['2022', '2023', '2024', '2025', '2026', '2027', '2028'];
-                                if (!blocked.includes(code) && code.length >= 4 && code.length <= 6) {
-                                    return code;
-                                }
-                            }
-                        }
-                        return null;
-                    });
-
-                    if (code && !triedCodes.has(code)) {
-                        triedCodes.add(code);
-                        log(`Verification code extracted from email #${i + 1}: ${code}`);
-                        return code;
-                    } else if (code) {
-                        log(`Email #${i + 1} code ${code} already tried, checking next email...`);
-                        // Go back to inbox to try next email
-                        await emailPage.goto('https://outlook.live.com/mail/', {
-                            waitUntil: 'domcontentloaded', timeout: 15000
-                        }).catch(() => null);
-                        await emailPage.waitForTimeout(3000);
-                    } else {
-                        log(`Email #${i + 1}: could not extract code, checking next...`);
-                        await emailPage.goto('https://outlook.live.com/mail/', {
-                            waitUntil: 'domcontentloaded', timeout: 15000
-                        }).catch(() => null);
-                        await emailPage.waitForTimeout(3000);
-                    }
-                }
-
-                log('All visible TikTok emails processed, waiting for new email...');
-            } else {
-                log('No TikTok emails in inbox yet, waiting 10s...');
-            }
-
-            await emailPage.waitForTimeout(10000);
-        }
-
-        log('Timed out waiting for verification email');
-        return null;
-    } finally {
-        await emailPage.close().catch(() => null);
-    }
-}
-
 async function runTikTokLogin(profile) {
     const profileId = profile.id;
     const userDataDir = path.join(PROFILES_DIR, profile.name);
@@ -7562,8 +7305,10 @@ async function runTikTokLogin(profile) {
 
     log('Login session started');
 
+    // Declared outside try: the finally block below needs it.
+    let tiktokPage = null;
     try {
-        const tiktokPage = await browser.newPage();
+        tiktokPage = await browser.newPage();
 
         // --- STEP 0: Try cookie-based login first ---
         const hasCookies = profile.cookies && profile.cookies.trim();
@@ -7620,507 +7365,16 @@ async function runTikTokLogin(profile) {
             }
         }
 
-        // --- STEP 1: Navigate to TikTok login ---
-        log('Navigating to TikTok login page...');
-        await tiktokPage.goto('https://www.tiktok.com/login?redirect_url=https%3A%2F%2Fwww.tiktok.com%2Ftiktokstudio&enter_method=redirect&enter_from=tiktokstudio', {
-            waitUntil: 'domcontentloaded',
-            timeout: 30000
+        // --- Login with id/password, then 2FA (TOTP) or email verification (Outlook + recovery mail) ---
+        const result = await loginTikTokAccount({
+            context: browser,
+            page: tiktokPage,
+            profile,
+            log,
+            shouldStop: () => session.stop,
+            onStep: (step) => { session.stats.step = step; }
         });
-        await tiktokPage.waitForTimeout(3000);
-        session.stats.step = 'tiktok_login_page';
-
-        // --- STEP 2: Detect if already logged in ---
-        let currentUrl = tiktokPage.url();
-        if (!currentUrl.includes('/login') && !currentUrl.includes('/passport')) {
-            log('Already logged in - current URL: ' + currentUrl);
-            session.stats.step = 'already_logged_in';
-            return;
-        }
-
-        // --- STEP 3: Choose email login ---
-        await engageDismissPopups(tiktokPage, log);
-
-        const phoneEmailSelectors = [
-            'a:has-text("Use phone"), button:has-text("phone"), :text("Use phone / email")',
-            ':text-matches("phone.*email", "i")',
-            ':text-matches("email.*username", "i")',
-        ];
-        let phoneEmailBtn = null;
-        for (const sel of phoneEmailSelectors) {
-            phoneEmailBtn = await tiktokPage.$(sel);
-            if (phoneEmailBtn && await phoneEmailBtn.isVisible().catch(() => false)) break;
-            phoneEmailBtn = null;
-        }
-        if (phoneEmailBtn) {
-            await phoneEmailBtn.click();
-            await tiktokPage.waitForTimeout(2000);
-            log('Clicked "Use phone / email / username"');
-        }
-
-        const emailLoginSelectors = [
-            ':text-matches("Log in with email", "i")',
-            'a:has-text("email"), :text-matches("email or username", "i")',
-        ];
-        let emailLoginLink = null;
-        for (const sel of emailLoginSelectors) {
-            emailLoginLink = await tiktokPage.$(sel);
-            if (emailLoginLink && await emailLoginLink.isVisible().catch(() => false)) break;
-            emailLoginLink = null;
-        }
-        if (emailLoginLink) {
-            await emailLoginLink.click();
-            await tiktokPage.waitForTimeout(2000);
-            log('Clicked "Log in with email"');
-        }
-
-        session.stats.step = 'entering_credentials';
-
-        // --- STEP 4: Enter email ---
-        const emailSelectors = [
-            'input[placeholder*="email" i]',
-            'input[placeholder*="username" i]',
-            'input[name="email"]',
-            'input[name="username"]',
-        ];
-        let emailInput = null;
-        for (const sel of emailSelectors) {
-            emailInput = await tiktokPage.waitForSelector(sel, { timeout: 5000, state: 'visible' }).catch(() => null);
-            if (emailInput) break;
-        }
-        if (!emailInput) {
-            // Fallback: first visible text input
-            const textInputs = await tiktokPage.$$('input[type="text"]:visible, input:not([type="password"]):not([type="hidden"]):visible');
-            if (textInputs.length > 0) emailInput = textInputs[0];
-        }
-        if (!emailInput) throw new Error('Could not find email input on TikTok login page');
-
-        await emailInput.click();
-        await emailInput.fill('');
-        await emailInput.type(profile.email, { delay: 80 });
-        log('Email entered');
-        session.stats.step = 'email_entered';
-
-        // --- STEP 5: Enter password ---
-        const passwordInput = await tiktokPage.waitForSelector(
-            'input[type="password"]',
-            { timeout: 5000, state: 'visible' }
-        ).catch(() => null);
-        if (!passwordInput) throw new Error('Could not find password input');
-
-        await passwordInput.click();
-        await passwordInput.fill('');
-        await passwordInput.type(profile.pass, { delay: 80 });
-        log('Password entered');
-        session.stats.step = 'password_entered';
-
-        // --- STEP 6: Click login button ---
-        const loginButtonSelectors = [
-            'button:has-text("Log in"):not(:has-text("Log in with"))',
-            'button[type="submit"]:has-text("Log")',
-            'button:has-text("Login")',
-            'button:has-text("Sign in")',
-        ];
-        let loginButton = null;
-        for (const sel of loginButtonSelectors) {
-            loginButton = await tiktokPage.$(sel);
-            if (loginButton && await loginButton.isVisible().catch(() => false)
-                && !await loginButton.isDisabled().catch(() => false)) break;
-            loginButton = null;
-        }
-        if (!loginButton) throw new Error('Could not find active login button');
-
-        await loginButton.click();
-        log('Login button clicked');
-        session.stats.step = 'submitted_credentials';
-        await tiktokPage.waitForTimeout(3000);
-
-        // --- STEP 7: Handle captcha & verification code ---
-        const captchaMaxWait = 5 * 60 * 1000;
-        const captchaStart = Date.now();
-        let captchaDetected = false;
-
-        while (Date.now() - captchaStart < captchaMaxWait) {
-            if (session.stop) throw new Error('Login stopped by user');
-
-            const currentUrl = tiktokPage.url();
-            if (!currentUrl.includes('/login') && !currentUrl.includes('/passport')) {
-                log('Redirected away from login page: ' + currentUrl);
-                break;
-            }
-
-            // Also check if we're on a verification code screen — break immediately
-            const pageState = await tiktokPage.evaluate(() => {
-                const bodyText = (document.body.innerText || '').toLowerCase();
-                const captchaKeywords = ['captcha', 'slide to verify', 'puzzle', 'slider',
-                    'security check', 'robot', '验证', 'tsec', 'are you a human',
-                    'drag the slider', 'rotate the image'];
-                const codeKeywords = ['verification code', 'security code', 'verify your',
-                    'confirm your identity', 'enter the code', 'enter code',
-                    'mã xác minh', 'nhập mã', '6-digit code', '6 digit code',
-                    'authentication code', 'login code', 'sign-in code',
-                    'send code', 'sent a code', 'we sent', 'enter confirmation code'];
-
-                const hasCaptcha = captchaKeywords.some(t => bodyText.includes(t));
-                const hasCodeScreen = codeKeywords.some(t => bodyText.includes(t));
-
-                // Also check for code input fields
-                const codeInputs = document.querySelectorAll(
-                    'input[placeholder*="code" i], input[placeholder*="verification" i], ' +
-                    'input[placeholder*="6-digit" i], input[name*="code" i], input[name*="verify" i]'
-                );
-
-                return {
-                    hasCaptcha,
-                    hasCodeScreen: hasCodeScreen || codeInputs.length > 0,
-                    bodyText: bodyText.substring(0, 500)
-                };
-            }).catch(() => ({ hasCaptcha: false, hasCodeScreen: false, bodyText: '' }));
-
-            if (pageState.hasCodeScreen) {
-                log('Verification code screen detected. Proceeding to retrieve code...');
-                session.stats.step = 'code_screen_detected';
-                break;
-            }
-
-            if (pageState.hasCaptcha && !captchaDetected) {
-                captchaDetected = true;
-                log('CAPTCHA detected! Waiting for user to solve it manually...');
-                session.stats.step = 'waiting_captcha';
-            }
-
-            if (captchaDetected && !pageState.hasCaptcha) {
-                log('CAPTCHA appears solved. Checking login state...');
-                session.stats.step = 'captcha_solved';
-                await tiktokPage.waitForTimeout(3000);
-                break;
-            }
-
-            // Check for errors
-            const errorTexts = [
-                'incorrect password', 'wrong password', 'too many attempts',
-                'does not exist', 'account not found', 'suspended', 'banned'
-            ];
-            const bodyText = pageState.bodyText;
-            for (const errText of errorTexts) {
-                if (bodyText.includes(errText)) {
-                    throw new Error(`Login rejected: ${errText}`);
-                }
-            }
-
-            await tiktokPage.waitForTimeout(2000);
-        }
-
-        // --- STEP 8: Check login result ---
-        currentUrl = tiktokPage.url();
-        if (!currentUrl.includes('/login') && !currentUrl.includes('/passport')) {
-            log('Login successful! Redirected to: ' + currentUrl);
-            session.stats.step = 'complete';
-            return;
-        }
-
-        // --- STEP 9: Handle verification flow ---
-        // STEP 9a: TikTok may show "Verify it's really you" screen — click email option first
-        const verifyIdentityIndicators = [
-            'verify it\'s really you',
-            'verify your identity',
-            'choose a verification method',
-            'select a verification method',
-            'xác minh danh tính',
-        ];
-        const bodyTextLower = (await tiktokPage.evaluate(() =>
-            (document.body.innerText || '').toLowerCase()
-        ).catch(() => '')) || '';
-
-        const isVerifyIdentityScreen = verifyIdentityIndicators.some(ind =>
-            bodyTextLower.includes(ind)
-        );
-
-        if (isVerifyIdentityScreen) {
-            log('"Verify identity" screen detected. Clicking email option...');
-            const emailOptionSelectors = [
-                'div[class*="pc-home-item"]',               // TikTok email option container
-                'div[class*="home-item"]',                  // fallback
-                ':text("Email")',                           // "Email" text in the option
-                ':text-matches("email", "i")',              // case-insensitive email text
-                'div[class*="item"]:has-text("Email")',     // item containing Email text
-                'div[class*="item"]:has-text("hotmail")',  // item containing hotmail
-                'div[class*="item"]:has-text("gmail")',    // item containing gmail
-            ];
-            for (const sel of emailOptionSelectors) {
-                const opt = await tiktokPage.$(sel);
-                if (opt && await opt.isVisible().catch(() => false)) {
-                    await opt.click();
-                    log(`Clicked email option via ${sel}`);
-                    await tiktokPage.waitForTimeout(5000);
-                    break;
-                }
-            }
-            // After clicking email option, look for "Send code" or similar confirmation button
-            // The button may take a moment to become enabled
-            await tiktokPage.waitForTimeout(2000);
-            const sendBtnSelectors = [
-                'button:has-text("Send code"):not([disabled])',
-                'button:has-text("Send")',
-                'button:has-text("Verify")',
-                'button:has-text("Next")',
-                'button:has-text("Continue")',
-                'button:has-text("Confirm")',
-                ':text("Send code")',
-                'div[role="button"]:has-text("Send")',
-            ];
-            for (const sel of sendBtnSelectors) {
-                try {
-                    const btn = await tiktokPage.waitForSelector(sel, { timeout: 5000, state: 'visible' });
-                    if (btn) {
-                        const disabled = await btn.isDisabled().catch(() => false);
-                        if (!disabled) {
-                            await btn.click({ force: true });
-                            log(`Clicked "${(await btn.innerText().catch(() => sel))}" via ${sel}`);
-                            session.stats.step = 'code_sent';
-                            await tiktokPage.waitForTimeout(45000);
-                            break;
-                        }
-                    }
-                } catch (e) { /* selector not found or not enabled, try next */ }
-            }
-        }
-
-        // STEP 9b: Look for and click any button that triggers sending the verification code
-        const sendCodeSelectors = [
-            'button:has-text("Send code")',
-            'button:has-text("send code")',
-            ':text("Send code")',
-            'button:has-text("Verify")',
-            'button:has-text("Send")',
-            'button:has-text("Next")',
-            'button:has-text("Continue")',
-            'button:has-text("Confirm")',
-            'button:has-text("Yes")',
-            ':text-matches("send.*code", "i")',
-            ':text-matches("gửi.*mã", "i")',
-            ':text-matches("use.*email", "i")',
-            ':text-matches("confirm.*email", "i")',
-            ':text-matches("select.*email", "i")',
-            'div[role="button"]:has-text("Send")',
-            'div[role="button"]:has-text("Continue")',
-        ];
-
-        let sendBtnClicked = false;
-        for (const sel of sendCodeSelectors) {
-            const sendBtn = await tiktokPage.$(sel);
-            if (sendBtn && await sendBtn.isVisible().catch(() => false)
-                && !await sendBtn.isDisabled().catch(() => true)) {
-                await sendBtn.click();
-                log(`Clicked "Send code" button via ${sel}`);
-                session.stats.step = 'code_sent';
-                sendBtnClicked = true;
-                // Wait for TikTok to send the email — new email needs time to arrive in inbox
-                await tiktokPage.waitForTimeout(45000);
-                break;
-            }
-        }
-
-        if (!sendBtnClicked) {
-            // Debug: log visible buttons on page
-            const btns = await tiktokPage.evaluate(() => {
-                const buttons = document.querySelectorAll('button, div[role="button"], a[role="button"], span[role="button"]');
-                const info = [];
-                for (const b of buttons) {
-                    if (b.offsetParent !== null) {
-                        info.push((b.innerText || b.textContent || '').substring(0, 60).trim());
-                    }
-                }
-                return info.filter(t => t.length > 0);
-            }).catch(() => []);
-            log(`Debug: visible buttons on page: ${JSON.stringify(btns)}`);
-        }
-
-        // Now look for the code input field
-        const codeInputSelectors = [
-            'input[placeholder*="code" i]',
-            'input[placeholder*="verification" i]',
-            'input[placeholder*="6-digit" i]',
-            'input[placeholder*="6 digit" i]',
-            'input[name*="code" i]',
-            'input[name*="verify" i]',
-            'input[aria-label*="code" i]',
-            'input[aria-label*="verification" i]',
-            'input[type="text"]:not([placeholder*="email" i]):not([placeholder*="phone" i]):not([placeholder*="password" i])',
-            'input:not([type="hidden"]):not([type="password"]):not([type="email"]):not([type="submit"])',
-        ];
-
-        let codeInput = null;
-        for (const sel of codeInputSelectors) {
-            codeInput = await tiktokPage.$(sel);
-            if (codeInput && await codeInput.isVisible().catch(() => false)) break;
-            codeInput = null;
-        }
-
-        // Also check for verification text on page
-        const hasVerificationText = await tiktokPage.evaluate(() => {
-            const text = (document.body.innerText || '').toLowerCase();
-            return text.includes('verification code') || text.includes('security code')
-                || text.includes('confirm your identity') || text.includes('enter the code')
-                || text.includes('mã xác minh') || text.includes('nhập mã');
-        }).catch(() => false);
-
-        if (hasVerificationText || codeInput) {
-            log('Verification code required. Opening Hotmail to retrieve code...');
-            session.stats.step = 'retrieving_code';
-
-            const triedCodes = new Set();
-            let verified = false;
-
-            for (let retry = 0; retry < 3 && !verified; retry++) {
-                if (session.stop) break;
-                if (retry > 0) log(`Retry attempt ${retry + 1}/3 for verification code...`);
-
-                let code = null;
-                try {
-                    code = await retrieveVerificationCode(browser, profile, log, triedCodes);
-                } catch (err) {
-                    log(`Error retrieving verification code: ${err.message}`);
-                    if (retry < 2) {
-                        log('Will retry...');
-                        continue;
-                    }
-                    break;
-                }
-
-                if (!code) {
-                    log('Could not retrieve verification code from email');
-                    break;
-                }
-
-                log(`Retrieved verification code (${code}). Hotmail tab closed. Waiting 2s before entering code...`);
-                await tiktokPage.waitForTimeout(2000);
-
-                // Always re-find code input — page may have changed during Hotmail retrieval
-                codeInput = null;
-                for (const sel of codeInputSelectors) {
-                    codeInput = await tiktokPage.$(sel);
-                    if (codeInput && await codeInput.isVisible().catch(() => false)) break;
-                    codeInput = null;
-                }
-                if (!codeInput) {
-                    log('Could not find code input field after retrieving code');
-                    break;
-                }
-
-                // Focus and type code character by character, plus set native value as fallback
-                try {
-                    await codeInput.focus().catch(() => {});
-                    await codeInput.click().catch(() => {});
-                    await tiktokPage.keyboard.press('Control+A').catch(() => {});
-                    await tiktokPage.keyboard.press('Backspace').catch(() => {});
-                    await codeInput.type(code, { delay: 100 }).catch(() => {});
-                } catch (e) {}
-
-                await codeInput.evaluate((el, val) => {
-                    if (el.value !== val) {
-                        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                            window.HTMLInputElement.prototype, 'value'
-                        ).set;
-                        nativeInputValueSetter.call(el, val);
-                        el.dispatchEvent(new Event('input', { bubbles: true }));
-                        el.dispatchEvent(new Event('change', { bubbles: true }));
-                    }
-                }, code);
-
-                log(`Verification code ${code} entered.`);
-                await tiktokPage.waitForTimeout(1000);
-
-                // Press Enter & Click submit button
-                await tiktokPage.keyboard.press('Enter').catch(() => {});
-                const verifyBtn = await tiktokPage.$('button:has-text("Verify"), button:has-text("Submit"), button:has-text("Confirm"), button:has-text("Next"), button[type="submit"]');
-                if (verifyBtn && await verifyBtn.isVisible().catch(() => false)) {
-                    await verifyBtn.click({ force: true }).catch(() => {});
-                    log('Clicked verify/submit button');
-                }
-
-                // Poll for login success or explicit error for up to 15 seconds
-                log('Waiting for TikTok login verification response...');
-                let isSuccess = false;
-                let hasExplicitError = false;
-
-                for (let poll = 0; poll < 15; poll++) {
-                    await tiktokPage.waitForTimeout(1000);
-                    const currentUrl = tiktokPage.url();
-
-                    // Check URL redirection
-                    if (!currentUrl.includes('/login') && !currentUrl.includes('/passport')) {
-                        isSuccess = true;
-                        break;
-                    }
-
-                    // Check session cookies
-                    try {
-                        const cookies = await browser.cookies();
-                        const hasSessionCookie = cookies.some(c => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
-                        if (hasSessionCookie) {
-                            isSuccess = true;
-                            break;
-                        }
-                    } catch (e) {}
-
-                    // Check avatar / logged in elements
-                    const avatarFound = await tiktokPage.$('[data-e2e="user-avatar"], [data-e2e="profile-icon"], header img, a[href*="/@"]').catch(() => null);
-                    if (avatarFound && await avatarFound.isVisible().catch(() => false)) {
-                        isSuccess = true;
-                        break;
-                    }
-
-                    // Check for explicit error message on page
-                    const pageText = await tiktokPage.evaluate(() => (document.body.innerText || '').toLowerCase()).catch(() => '');
-                    if (pageText.includes('incorrect code') || pageText.includes('invalid code') || pageText.includes('mã không đúng') || pageText.includes('expired') || pageText.includes('too many attempts')) {
-                        hasExplicitError = true;
-                        log('TikTok reported incorrect/invalid verification code.');
-                        break;
-                    }
-                }
-
-                if (isSuccess) {
-                    log('Login successful after verification!');
-                    verified = true;
-                    session.stats.step = 'complete';
-                    return;
-                }
-
-                if (!hasExplicitError) {
-                    log('Verification submitted. Waiting additional 10s for page transition...');
-                    await tiktokPage.waitForTimeout(10000);
-                    const checkUrl = tiktokPage.url();
-                    if (!checkUrl.includes('/login') && !checkUrl.includes('/passport')) {
-                        log('Login successful after verification!');
-                        verified = true;
-                        session.stats.step = 'complete';
-                        return;
-                    }
-                }
-
-                log(`Verification code ${code} rejected or expired. Will retry...`);
-                session.stats.step = 'verification_retrying';
-            }
-
-            if (!verified) {
-                log('Verification code attempts exhausted or failed. Waiting for manual verification...');
-                session.stats.step = 'awaiting_manual_verification';
-                // Wait for user to handle manually
-                for (let i = 0; i < 60; i++) {
-                    if (session.stop) break;
-                    await tiktokPage.waitForTimeout(5000);
-                    const url = tiktokPage.url();
-                    if (!url.includes('/login') && !url.includes('/passport')) {
-                        log('Login completed (manually)!');
-                        session.stats.step = 'complete';
-                        return;
-                    }
-                }
-            }
-        } else {
-            log('After login: on page but no clear success/error. URL: ' + currentUrl);
-            session.stats.step = 'unclear_state';
-        }
+        session.stats.step = result; // 'complete' | 'already_logged_in'
 
     } catch (err) {
         log(`Login error: ${err.message}`);
@@ -8140,7 +7394,7 @@ async function runTikTokLogin(profile) {
                 log(`Failed to save cookies: ${e.message}`);
             }
             log('Login successful! Keeping browser open for 10 seconds before closing...');
-            await tiktokPage.waitForTimeout(10000).catch(() => new Promise(r => setTimeout(r, 10000)));
+            await new Promise(r => setTimeout(r, 10000));
         }
         loggingInProfiles.delete(profileId);
         await browser.close().catch(() => null);

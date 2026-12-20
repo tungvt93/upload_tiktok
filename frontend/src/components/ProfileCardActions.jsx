@@ -29,7 +29,7 @@ const ProfileCardActions = ({
   isAddingFavoriteMusic,
   musicSearchTerm
 }) => {
-  const canLogin = profile.cookies || profile.email || profile.pass;
+  const canLogin = profile.cookies || ((profile.account_id || profile.email) && profile.pass);
   const uploading = profile.status === 'uploading';
   const hasMusic = Boolean(musicSearchTerm && musicSearchTerm.trim());
 

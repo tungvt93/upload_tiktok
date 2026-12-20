@@ -28,6 +28,7 @@ const EditProfileModal = ({
   onUpdateFolder,
   onSelectFolder,
   onUpdateProxy,
+  onUpdateAccountField,
   onUpdateUseProxy,
   onUpdateChannelIds,
   onUpdateSchedule,
@@ -50,6 +51,19 @@ const EditProfileModal = ({
   musicSearchTerm,
   onUpdateMusicSearchTerm
 }) => {
+  // Local drafts for account fields: saved on blur, not on every keystroke
+  const [recoveryDraft, setRecoveryDraft] = useState('');
+  const [twoFaDraft, setTwoFaDraft] = useState('');
+  useEffect(() => {
+    setRecoveryDraft(profile?.recovery_email || '');
+    setTwoFaDraft(profile?.two_fa || '');
+  }, [profile?.id, profile?.recovery_email, profile?.two_fa]);
+
+  const saveAccountField = (field, draft, current) => {
+    if ((draft || '') === (current || '')) return;
+    onUpdateAccountField?.(profile.id, field, draft);
+  };
+
   const [kernels, setKernels] = useState([]);
   useEffect(() => {
     if (!isOpen) return;
@@ -203,6 +217,32 @@ const EditProfileModal = ({
                 <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
                   Mỗi video upload sẽ lần lượt chọn từng bài nhạc trong danh sách trên (xoay vòng: Video 1 -&gt; Bài 1, Video 2 -&gt; Bài 2,...).
                 </span>
+              </div>
+
+              {/* Account recovery & 2FA */}
+              <div style={{ marginBottom: '20px' }}>
+                <div className="field-title" style={{ fontSize: '0.75rem', marginBottom: '4px' }}>
+                  Mail khôi phục (mail khôi phục của email login)
+                </div>
+                <input
+                  className="input"
+                  style={{ fontSize: '0.75rem', padding: '8px 12px', width: '100%', marginBottom: '10px' }}
+                  placeholder="recovery@example.com"
+                  value={recoveryDraft}
+                  onChange={(e) => setRecoveryDraft(e.target.value)}
+                  onBlur={() => saveAccountField('recovery_email', recoveryDraft.trim(), profile.recovery_email)}
+                />
+                <div className="field-title" style={{ fontSize: '0.75rem', marginBottom: '4px' }}>
+                  Mã 2FA
+                </div>
+                <input
+                  className="input"
+                  style={{ fontSize: '0.75rem', padding: '8px 12px', width: '100%' }}
+                  placeholder="Mã 2FA / secret key"
+                  value={twoFaDraft}
+                  onChange={(e) => setTwoFaDraft(e.target.value)}
+                  onBlur={() => saveAccountField('two_fa', twoFaDraft.trim(), profile.two_fa)}
+                />
               </div>
 
               {/* Proxy Server & Toggle */}

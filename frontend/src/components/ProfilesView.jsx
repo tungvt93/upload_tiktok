@@ -16,6 +16,7 @@ import {
   Zap,
   Sliders,
   FileJson,
+  Globe,
 } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
 import ProfileCard from './ProfileCard';
@@ -25,6 +26,7 @@ import ImportFolderModal from './ImportFolderModal';
 import ExportFolderModal from './ExportFolderModal';
 import EditProfileModal from './EditProfileModal';
 import BulkEditModal from './BulkEditModal';
+import SetProxyModal from './SetProxyModal';
 import IconActionButton from './IconActionButton';
 import BatchStatusBanner from './BatchStatusBanner';
 
@@ -49,6 +51,7 @@ const ProfilesView = ({
   startBulkEngage,
   stopBulkEngage,
   startBulkLogin,
+  stopBulkLogin,
   openStatsModal,
   clearTrash,
   clearDebugFiles,
@@ -136,6 +139,10 @@ const ProfilesView = ({
   openBulkEditModal,
   closeBulkEditModal,
   updateProfilesBulk,
+  isSetProxyModalOpen,
+  openSetProxyModal,
+  closeSetProxyModal,
+  applyProxiesToSelected,
   // edit modal
   editingProfileId,
   editingProfile,
@@ -144,6 +151,7 @@ const ProfilesView = ({
   updateProfileFolder,
   handleSelectFolder,
   updateProfileProxy,
+  updateProfileAccountField,
   updateProfileUseProxy,
   updateProfileChannelIds,
   updateProfileSchedule,
@@ -334,16 +342,17 @@ const ProfilesView = ({
             border="rgba(239, 68, 68, 0.25)"
             size="32px"
           />
-          <IconActionButton
-            icon={<LogIn size={15} />}
-            onClick={startBulkLogin}
-            disabled={!hasSelection || isLoading}
-            title={hasSelection ? 'Login TikTok cho tất cả đã chọn' : 'Tick checkbox trên từng profile cần Login'}
-            color="var(--success)"
-            bg="rgba(16, 185, 129, 0.08)"
-            border="rgba(16, 185, 129, 0.25)"
-            size="32px"
-          />
+          {loggingInProfiles.size > 0 && (
+            <IconActionButton
+              icon={<StopCircle size={15} className="animate-pulse" />}
+              onClick={stopBulkLogin}
+              title={`Dừng login hàng loạt (${loggingInProfiles.size} đang chờ/đang login)`}
+              color="var(--error)"
+              bg="rgba(239, 68, 68, 0.1)"
+              border="rgba(239, 68, 68, 0.3)"
+              size="32px"
+            />
+          )}
           {(() => {
             const selectedEngaging = [...(selectedForRun || [])].filter((id) => engagingProfiles?.has?.(id));
             const allSelectedEngaging = hasSelection && selectedEngaging.length === (selectedForRun?.size || 0);
@@ -380,7 +389,29 @@ const ProfilesView = ({
             border="rgba(59, 130, 246, 0.3)"
             size="32px"
           />
+          <IconActionButton
+            icon={<Globe size={15} />}
+            onClick={openSetProxyModal}
+            disabled={!hasSelection}
+            title={hasSelection ? 'Set proxy hàng loạt cho các profile đã chọn' : 'Tick checkbox trên từng profile cần set proxy'}
+            color="#60a5fa"
+            bg="rgba(96, 165, 250, 0.1)"
+            border="rgba(96, 165, 250, 0.3)"
+            size="32px"
+          />
 
+          <button
+            type="button"
+            className="btn-run btn-run--login"
+            onClick={startBulkLogin}
+            disabled={!hasSelection}
+            title={hasSelection
+              ? 'Login TikTok lần lượt các profile đã chọn (số profile mở cùng lúc theo Settings)'
+              : 'Tick checkbox trên từng profile cần Login'}
+          >
+            <LogIn size={14} aria-hidden="true" />
+            Login
+          </button>
           <button
             type="button"
             className="btn-run"
@@ -523,6 +554,7 @@ const ProfilesView = ({
         onUpdateFolder={updateProfileFolder}
         onSelectFolder={handleSelectFolder}
         onUpdateProxy={updateProfileProxy}
+        onUpdateAccountField={updateProfileAccountField}
         onUpdateUseProxy={updateProfileUseProxy}
         onUpdateChannelIds={updateProfileChannelIds}
         onUpdateSchedule={updateProfileSchedule}
@@ -552,6 +584,13 @@ const ProfilesView = ({
         selectedCount={selectedForRun.size}
         groups={groups}
         onSave={updateProfilesBulk}
+      />
+
+      <SetProxyModal
+        isOpen={isSetProxyModalOpen}
+        onClose={closeSetProxyModal}
+        selectedCount={selectedForRun.size}
+        onSubmit={applyProxiesToSelected}
       />
     </section>
   );
