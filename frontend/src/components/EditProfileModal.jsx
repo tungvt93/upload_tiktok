@@ -43,6 +43,7 @@ const EditProfileModal = ({
   onUpdateRenderVideoLong,
   onUpdateUseFingerprint,
   onUpdateKernel,
+  onUpdateBrowserMode,
   onResetFingerprint,
   onSelectAvatar,
   selectedAvatarPath,
@@ -507,6 +508,32 @@ const EditProfileModal = ({
                 </div>
               )}
 
+              {/* Browser mode. browser_mode is absent until the backend has been restarted with support for it. */}
+              <div style={{ marginBottom: '20px', padding: '10px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
+                <label htmlFor="browser-mode" style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: '700', marginBottom: '6px' }}>
+                  <ShieldCheck size={14} color="#10b981" style={{ flexShrink: 0 }} />
+                  Chế độ trình duyệt
+                </label>
+                <select
+                  id="browser-mode"
+                  className="input-field"
+                  value={profile.browser_mode || 'default'}
+                  disabled={!('browser_mode' in profile)}
+                  onChange={(e) => onUpdateBrowserMode && onUpdateBrowserMode(profile.id, e.target.value)}
+                  style={{ width: '100%' }}
+                >
+                  <option value="default">Mặc định</option>
+                  <option value="ssma">Kiểu SSMA (Orbita)</option>
+                </select>
+                <span style={{ display: 'block', fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '6px' }}>
+                  {!('browser_mode' in profile)
+                    ? 'Cần khởi động lại backend để dùng mục này.'
+                    : profile.browser_mode === 'ssma'
+                      ? 'Dùng Orbita với fingerprint riêng và dữ liệu trình duyệt riêng: cần có cookie hoặc đăng nhập lại. Bỏ qua mục Trình duyệt bên dưới.'
+                      : 'Dùng trình duyệt chọn ở mục bên dưới. Không nên đổi chế độ cho tài khoản đang chạy ổn định.'}
+                </span>
+              </div>
+
               {/* Custom Chromium kernel */}
               <div style={{ marginBottom: '20px', padding: '10px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)' }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: '700', marginBottom: '6px' }}>
@@ -516,6 +543,7 @@ const EditProfileModal = ({
                 <select
                   className="input-field"
                   value={profile.kernel_path || ''}
+                  disabled={profile.browser_mode === 'ssma'}
                   onChange={(e) => onUpdateKernel && onUpdateKernel(profile.id, e.target.value)}
                   style={{ width: '100%' }}
                 >

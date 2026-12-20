@@ -46,7 +46,8 @@ import {
   markAllDone, cancelJob, isAborted, getExcelBuffer,
 } from './stats-store.js';
 import { runStatsForProfile } from './stats-automation.mjs';
-import { buildBrowserLaunchOptions, launchProfileBrowser, launchUploadBrowser } from './browser-launch.js';
+import { buildBrowserLaunchOptions, launchProfileBrowser, launchUploadBrowser, openSsmaManually } from './browser-launch.js';
+import { isSsmaMode, normalizeBrowserMode, needsCookieSeed, markCookiesSeeded, orbitaDataDir } from './orbita-mode.js';
 import { resolveKernelExecutable, readKernelVersion, listKernels } from './kernel-manager.js';
 import { alignToKernel, validateFingerprint } from './fingerprint.js';
 import { resolveDouyinVideoUrls, isDouyinVideoUrl, isDouyinNoteUrl, extractDouyinVideoId } from './douyin-resolver.js';
@@ -346,6 +347,10 @@ try {
     if (!hasKernelPath) {
         db.exec('ALTER TABLE profiles ADD COLUMN kernel_path TEXT;');
         console.log('Added kernel_path column to profiles table');
+    }
+    if (!tableInfo.some((col) => col.name === 'browser_mode')) {
+        db.exec("ALTER TABLE profiles ADD COLUMN browser_mode TEXT DEFAULT 'default';");
+        console.log('Added browser_mode column to profiles table');
     }
 } catch (err) {
     console.error('Migration error (fingerprint columns):', err);
@@ -712,7 +717,70 @@ async function runYtDlpWithRotation(args, { spawnChild, label = 'yt-dlp' } = {})
     throw lastErr;
 }
 
+// Cookies are handled the way SSMATool does, for every browser mode: the stored cookies go
+// into the browser once (again only when they change), as lasting cookies. After that the
+// browser profile owns them, so what TikTok refreshes is never overwritten with the stored copy.
+// A stored cookie without an expiry gets this one, or it would be gone when the browser closes.
+const SESSION_COOKIE_LIFETIME_S = 180 * 24 * 3600;
+
+/** The folder of the browser profile that holds the cookies (it also keeps the seed record). */
+const cookieSeedDir = (profile) => {
+    const userDataDir = path.join(PROFILES_DIR, profile.name);
+    return isSsmaMode(profile) ? orbitaDataDir(userDataDir) : userDataDir;
+};
+
+/** Store cookies that were just read from this profile's own browser. */
+function saveBrowserCookies(profile, cookies) {
+    const json = JSON.stringify(cookies);
+    db.prepare('UPDATE profiles SET cookies = ? WHERE id = ?').run(json, profile.id);
+    // They are already in the browser: adding them back later would only undo newer ones.
+    try {
+        markCookiesSeeded(cookieSeedDir(profile), { cookies: json });
+    } catch (e) {
+        console.warn(`[${profile.name}] Could not record the cookie seed: ${e.message}`);
+    }
+}
+
+// tt_csrf_token belongs to one browser session: TikTok sets a new one when it is missing.
+// A stored copy is never added, or it would stay for months as a lasting cookie.
+const PER_SESSION_COOKIES = new Set(['tt_csrf_token']);
+
+/**
+ * Open the main site's settings page once before working in TikTok Studio, as SSMATool does.
+ * Measured on a real profile, the page makes TikTok issue this browser its own values:
+ *   /setting itself                               → tt_csrf_token (and tt_chain_token)
+ *   /ttwid/check/                                 → ttwid (the stored one came from the browser
+ *                                                   the account was exported from)
+ *   /passport/web/org/account/permission_check/   → store-country-sign and the other store-* cookies
+ * The last two are requests the page sends a few seconds after it loads, so both are waited for.
+ * Going straight to TikTok Studio keeps the stored values for good. Never throws.
+ */
+async function refreshSiteCookies(browser, page, log = () => {}) {
+    try {
+        await browser.clearCookies({ name: 'tt_csrf_token' });
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            const seen = (part) => page.waitForResponse((r) => r.url().includes(part), { timeout: 15000 }).then(() => true, () => false);
+            const issued = Promise.all([seen('/ttwid/check'), seen('/passport/web/org/account/permission_check')]);
+            try {
+                await page.goto('https://www.tiktok.com/setting?lang=en', { waitUntil: 'domcontentloaded', timeout: 40000 });
+                const [ttwid, store] = await issued;
+                await page.waitForTimeout(1500);
+                log(`Opened tiktok.com/setting before TikTok Studio (ttwid ${ttwid ? 'renewed' : 'not renewed'}, store cookies ${store ? 'renewed' : 'not renewed'}).`);
+                return;
+            } catch (e) {
+                await issued;
+                log(`Opening tiktok.com/setting failed (attempt ${attempt}/2): ${e.message.split('\n')[0]}`);
+                await page.waitForTimeout(3000).catch(() => null);
+            }
+        }
+    } catch (e) {
+        log(`Skipped the tiktok.com/setting visit: ${e.message.split('\n')[0]}`);
+    }
+}
+
 async function injectProfileCookies(browser, profile) {
+    const seedDir = cookieSeedDir(profile);
+    if (!needsCookieSeed(seedDir, profile)) return;
     if (profile.cookies && profile.cookies.trim()) {
         try {
             let cookies;
@@ -735,7 +803,7 @@ async function injectProfileCookies(browser, profile) {
                 }).filter(Boolean);
             }
             if (Array.isArray(cookies) && cookies.length > 0) {
-                const cleanedCookies = cookies.map(c => {
+                const cleanedCookies = cookies.filter((c) => !PER_SESSION_COOKIES.has(c.name)).map(c => {
                     const clean = { ...c };
                     if (typeof clean.expires === 'number') {
                         clean.expires = Math.round(clean.expires);
@@ -743,9 +811,15 @@ async function injectProfileCookies(browser, profile) {
                     if (clean.sameSite && !['Lax', 'Strict', 'None'].includes(clean.sameSite)) {
                         delete clean.sameSite;
                     }
+                    // 'Lax' is what a cookie read back from a browser reports when the site set none.
+                    if (clean.sameSite === 'Lax') delete clean.sameSite;
+                    if (!(clean.expires > 0)) {
+                        clean.expires = Math.round(Date.now() / 1000) + SESSION_COOKIE_LIFETIME_S;
+                    }
                     return clean;
                 });
                 await browser.addCookies(cleanedCookies);
+                markCookiesSeeded(seedDir, profile);
                 console.log(`[${profile.name}] Automatically injected ${cleanedCookies.length} cookies into browser context`);
             }
         } catch (e) {
@@ -823,10 +897,13 @@ app.post('/api/profiles/export-import-json', async (req, res) => {
 
         // Keep cookies read from the browser so the next export does not need to open it again.
         if (stats.browserCookieIds.length > 0) {
-            const saveCookies = db.prepare('UPDATE profiles SET cookies = ? WHERE id = ?');
+            const findProfile = db.prepare('SELECT id, name, browser_mode FROM profiles WHERE id = ?');
             const cookiesById = new Map(data.profiles.map((p) => [p.id, p.cookies]));
             db.transaction((ids) => {
-                for (const id of ids) saveCookies.run(JSON.stringify(cookiesById.get(id)), id);
+                for (const id of ids) {
+                    const row = findProfile.get(id);
+                    if (row) saveBrowserCookies(row, cookiesById.get(id));
+                }
             })(stats.browserCookieIds);
             console.log(`[export-json] saved browser cookies to DB for ${stats.browserCookieIds.length} profile(s)`);
         }
@@ -1946,6 +2023,11 @@ app.patch('/api/profiles/:id', (req, res) => {
     if (req.body.kernel_path !== undefined) {
         const val = String(req.body.kernel_path || '').trim() || null;
         db.prepare('UPDATE profiles SET kernel_path = ? WHERE id = ?').run(val, profileId);
+    }
+    if (req.body.browser_mode !== undefined) {
+        const val = normalizeBrowserMode(req.body.browser_mode);
+        if (!val) return res.status(400).json({ error: 'Invalid browser_mode' });
+        db.prepare('UPDATE profiles SET browser_mode = ? WHERE id = ?').run(val, profileId);
     }
 
     res.json({ success: true });
@@ -3836,9 +3918,18 @@ app.post('/api/open-profile', async (req, res) => {
             log: (msg) => console.log(`[${profile.name}] ${msg}`)
         });
 
-        const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
-        await syncKernelFingerprint(profile);
-        await injectProfileCookies(browser, profile);
+        const studioUrl = 'https://www.tiktok.com/tiktokstudio/content';
+        const ssma = isSsmaMode(profile);
+        const browser = ssma
+            ? await openSsmaManually(userDataDir, profile, browserOptions, {
+                url: studioUrl,
+                injectCookies: (context) => injectProfileCookies(context, profile)
+            })
+            : await launchProfileBrowser(userDataDir, profile, browserOptions);
+        if (!ssma) {
+            await syncKernelFingerprint(profile);
+            await injectProfileCookies(browser, profile);
+        }
         manualBrowsers.set(profileId, browser);
 
         browser.on('close', () => {
@@ -3846,8 +3937,10 @@ app.post('/api/open-profile', async (req, res) => {
             console.log(`[${profile.name}] Manual browser closed`);
         });
 
-        const page = await browser.newPage();
-        await page.goto('https://www.tiktok.com/tiktokstudio/content', { waitUntil: 'domcontentloaded' }).catch(() => null);
+        if (!ssma) {
+            const page = await browser.newPage();
+            await page.goto(studioUrl, { waitUntil: 'domcontentloaded' }).catch(() => null);
+        }
 
         res.json({ status: 'opened', profile: profile.name });
     } catch (error) {
@@ -5484,6 +5577,8 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
             await browser.close();
             return 0;
         }
+
+        await refreshSiteCookies(browser, page, log);
 
         const maxUploads = forceUploadAll
             ? videos.length
@@ -7496,7 +7591,7 @@ async function runTikTokLogin(profile) {
 
                 if (Array.isArray(cookies) && cookies.length > 0) {
                     log(`Injecting ${cookies.length} cookies from stored profile...`);
-                    await browser.addCookies(cookies);
+                    await injectProfileCookies(browser, profile);
 
                     // Navigate to TikTok to check login state
                     await tiktokPage.goto('https://www.tiktok.com/', {
@@ -7515,9 +7610,7 @@ async function runTikTokLogin(profile) {
                         log('Login via cookies successful! Current URL: ' + currentUrl);
                         session.stats.step = 'cookie_login_complete';
                         // Refresh cookies from browser for future use
-                        const freshCookies = await browser.cookies();
-                        db.prepare('UPDATE profiles SET cookies = ? WHERE id = ?')
-                            .run(JSON.stringify(freshCookies), profileId);
+                        saveBrowserCookies(profile, await browser.cookies());
                         return;
                     }
                     log('Cookie login failed (profile avatar not found), falling back to email/password...');
@@ -8040,8 +8133,7 @@ async function runTikTokLogin(profile) {
             try {
                 const cookies = await browser.cookies();
                 if (cookies && cookies.length > 0) {
-                    db.prepare('UPDATE profiles SET cookies = ? WHERE id = ?')
-                        .run(JSON.stringify(cookies), profileId);
+                    saveBrowserCookies(profile, cookies);
                     log(`Saved ${cookies.length} cookies to profile`);
                 }
             } catch (e) {

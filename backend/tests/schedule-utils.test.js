@@ -230,3 +230,20 @@ test('isScheduledStatusLabel keeps the old Alarm-icon UI working', () => {
     assert.equal(isScheduledStatusLabel({ hasAlarmIcon: false, labelText: 'Oct 31, 11:40 PM' }), false);
     assert.equal(isScheduledStatusLabel({}), false);
 });
+
+test('formatScheduleValue writes the wall clock of the browser zone, not the machine zone', () => {
+    // 2026-04-12 09:45 UTC = 16:45 in Vietnam (UTC+7) = 02:45 in Los Angeles (PDT, UTC-7)
+    const instant = new Date(Date.UTC(2026, 3, 12, 9, 45));
+    assert.equal(formatScheduleValue(instant, 'time', { placeholder: 'HH:mm', timeZone: 'America/Los_Angeles' }), '02:45');
+    assert.equal(formatScheduleValue(instant, 'date', { placeholder: 'MM/DD/YYYY', timeZone: 'America/Los_Angeles' }), '04/12/2026');
+    assert.equal(formatScheduleValue(instant, 'time', { placeholder: 'HH:mm', timeZone: 'Asia/Ho_Chi_Minh' }), '16:45');
+});
+
+test('formatScheduleValue crosses midnight correctly in the browser zone', () => {
+    // 2026-04-12 20:30 UTC = 03:30 Apr 13 in Vietnam (UTC+7) = 13:30 Apr 12 in Los Angeles (PDT, UTC-7)
+    const instant = new Date(Date.UTC(2026, 3, 12, 20, 30));
+    assert.equal(formatScheduleValue(instant, 'date', { value: 'Apr 12, 2026', timeZone: 'America/Los_Angeles' }), 'Apr 12, 2026');
+    assert.equal(formatScheduleValue(instant, 'date', { value: 'Apr 12, 2026', timeZone: 'Asia/Ho_Chi_Minh' }), 'Apr 13, 2026');
+    assert.equal(formatScheduleValue(instant, 'time', { placeholder: 'hh:mm AM/PM', timeZone: 'America/Los_Angeles' }), '1:30 PM');
+    assert.equal(formatScheduleValue(instant, 'time', { placeholder: 'HH:mm', timeZone: 'Asia/Ho_Chi_Minh' }), '03:30');
+});
