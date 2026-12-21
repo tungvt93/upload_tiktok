@@ -45,6 +45,8 @@ const App = () => {
               setSourceFolder={ui.setSourceFolder}
               videosPerProfile={ui.videosPerProfile}
               setVideosPerProfile={ui.setVideosPerProfile}
+              deleteAfterDistribute={ui.deleteAfterDistribute}
+              setDeleteAfterDistribute={ui.setDeleteAfterDistribute}
               isDistributing={ui.isDistributing}
               distributeResult={ui.distributeResult}
               setDistributeResult={ui.setDistributeResult}

@@ -11,6 +11,8 @@ const DistributionView = ({
   setSourceFolder,
   videosPerProfile,
   setVideosPerProfile,
+  deleteAfterDistribute,
+  setDeleteAfterDistribute,
   isDistributing,
   distributeResult,
   setDistributeResult,
@@ -102,6 +104,23 @@ const DistributionView = ({
             />
           </div>
         </div>
+
+        {/* Delete source videos after distributing */}
+        <label
+          style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px', cursor: isDistributing ? 'default' : 'pointer', userSelect: 'none' }}
+        >
+          <input
+            type="checkbox"
+            checked={deleteAfterDistribute}
+            onChange={(e) => setDeleteAfterDistribute(e.target.checked)}
+            disabled={isDistributing}
+            style={{ cursor: 'pointer' }}
+          />
+          <span>Xóa video ở folder gốc sau khi phân phối</span>
+          <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            {deleteAfterDistribute ? '(di chuyển video)' : '(chỉ copy, giữ nguyên video gốc)'}
+          </span>
+        </label>
 
         {/* Calculation summary bar */}
         <div

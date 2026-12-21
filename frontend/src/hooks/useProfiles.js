@@ -64,6 +64,7 @@ const useProfiles = () => {
   const [distGroupId, setDistGroupId] = useState('all');
   const [sourceFolder, setSourceFolder] = useState('');
   const [videosPerProfile, setVideosPerProfile] = useState(1);
+  const [deleteAfterDistribute, setDeleteAfterDistribute] = useState(false);
   const [isDistributing, setIsDistributing] = useState(false);
   const [distributeResult, setDistributeResult] = useState(null);
 
@@ -1268,7 +1269,8 @@ const useProfiles = () => {
       const res = await axios.post('/api/distribution/distribute', {
         groupId: distGroupId,
         sourceFolder: sourceFolder.trim(),
-        videosPerProfile
+        videosPerProfile,
+        deleteSource: deleteAfterDistribute
       });
       setDistributeResult(res.data);
       if (res.data.missing > 0) {
@@ -1400,6 +1402,7 @@ const useProfiles = () => {
     distGroupProfiles,
     sourceFolder,
     videosPerProfile,
+    deleteAfterDistribute,
     isDistributing,
     distributeResult,
     // setters
@@ -1433,6 +1436,7 @@ const useProfiles = () => {
     setDistGroupId,
     setSourceFolder,
     setVideosPerProfile,
+    setDeleteAfterDistribute,
     setDistributeResult,
     handleSelectDistSourceFolder,
     // actions
