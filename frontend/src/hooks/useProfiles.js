@@ -1273,8 +1273,20 @@ const useProfiles = () => {
         deleteSource: deleteAfterDistribute
       });
       setDistributeResult(res.data);
-      if (res.data.missing > 0) {
-        setMessage({ type: 'warning', text: `Đã phân phối ${res.data.totalDistributed}/${res.data.totalExpected} video. Thiếu ${res.data.missing} video.` });
+      // Say why videos are missing: a folder that could not be read, or a copy that
+      // failed, otherwise "Thiếu N video" looks like the app lost them.
+      const unreadable = res.data.unreadableFolders || [];
+      const failed = res.data.failedVideos || [];
+      const reasons = [];
+      if (unreadable.length > 0) {
+        reasons.push(`đọc không được ${unreadable.length} folder (${unreadable[0].folder} — ${unreadable[0].code})`);
+      }
+      if (failed.length > 0) {
+        reasons.push(`${failed.length} video copy lỗi (${failed[0].code})`);
+      }
+      const why = reasons.length > 0 ? ` Nguyên nhân: ${reasons.join('; ')}.` : '';
+      if (res.data.missing > 0 || reasons.length > 0) {
+        setMessage({ type: 'warning', text: `Đã phân phối ${res.data.totalDistributed}/${res.data.totalExpected} video. Thiếu ${res.data.missing} video.${why}` });
       } else {
         setMessage({ type: 'success', text: `Đã phân phối thành công ${res.data.totalDistributed} video!` });
       }

@@ -6551,11 +6551,16 @@ app.post('/api/distribution/distribute', (req, res) => {
             normDir(p.video_folder || path.join(UPLOADS_DIR, p.profile_name))
         ));
         const videoFiles = [];
+        // Folders we could not enumerate, and videos we could not place. Both end up as
+        // unexplained "missing" videos unless they are reported back to the caller.
+        const unreadableFolders = [];
+        const failedVideos = [];
         const scanDir = (dir) => {
             let entries;
             try {
                 entries = fs.readdirSync(dir, { withFileTypes: true });
             } catch (scanErr) {
+                unreadableFolders.push({ folder: dir, code: scanErr.code || 'UNKNOWN', message: scanErr.message });
                 console.warn(`[Distribution] Cannot read ${dir}: ${scanErr.message}`);
                 return;
             }
@@ -6603,7 +6608,15 @@ app.post('/api/distribution/distribute', (req, res) => {
         };
 
         if (videoFiles.length === 0) {
-            return res.status(400).json({ error: `Không tìm thấy file video nào trong folder nguồn (kể cả folder con): ${sourceFolder}` });
+            // Say so when nothing was found because a folder could not be read, rather
+            // than reporting an empty folder the user can see is not empty.
+            const because = unreadableFolders.length > 0
+                ? ` Đọc không được ${unreadableFolders.length} folder, ví dụ: ${unreadableFolders[0].folder} (${unreadableFolders[0].code}).`
+                : '';
+            return res.status(400).json({
+                error: `Không tìm thấy file video nào trong folder nguồn (kể cả folder con): ${sourceFolder}.${because}`,
+                unreadableFolders
+            });
         }
 
         const totalExpected = targetProfiles.length * videosPerProfile;
@@ -6647,6 +6660,7 @@ app.post('/api/distribution/distribute', (req, res) => {
                     videoIndex++;
                     assigned = true;
                 } catch (moveErr) {
+                    failedVideos.push({ video: video.fullPath, code: moveErr.code || 'UNKNOWN', message: moveErr.message });
                     console.error(`[Distribution] Failed to move ${video.name} to ${destFile}:`, moveErr.message);
                     videoIndex++; // Skip this file
                     assigned = true;
@@ -6667,7 +6681,9 @@ app.post('/api/distribution/distribute', (req, res) => {
             totalDistributed,
             totalExpected,
             missing,
-            deletedSource: deleteSource
+            deletedSource: deleteSource,
+            unreadableFolders,
+            failedVideos
         });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message });
