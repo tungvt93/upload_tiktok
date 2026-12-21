@@ -39,6 +39,23 @@ export const BROWSER_WINDOW_WIDTH = Number(process.env.BROWSER_WINDOW_WIDTH) || 
 export const BROWSER_WINDOW_HEIGHT = Number(process.env.BROWSER_WINDOW_HEIGHT) || 1080;
 
 /**
+ * Windows display scaling (125%, 150%, ...) multiplies everything Chrome is told to do:
+ * a 1400-pixel window becomes 2100 physical pixels at 150%, filling the screen, and the
+ * page renders at 1400/1.5 CSS pixels so every element looks blown up. That is the
+ * "zoomed, far too big" window, and it differs per machine, which is exactly what one
+ * standard size is meant to avoid. Pin the scale so the standard means the same
+ * everywhere. BROWSER_DEVICE_SCALE_FACTOR=0 (or "auto") follows the machine's own
+ * scaling instead; a number sets it explicitly.
+ */
+export function resolveDeviceScaleFactor(envValue = process.env.BROWSER_DEVICE_SCALE_FACTOR) {
+    const raw = (envValue ?? '').trim().toLowerCase();
+    if (raw === '') return 1;
+    if (raw === '0' || raw === 'auto' || DISABLED_VALUES.has(raw)) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+/**
  * Resolve the ignore list from the STEALTH_IGNORE_DEFAULT_ARGS env var:
  *   unset / "1" / "true"  → default list above
  *   "0" / "false" / "off" → disabled (Playwright defaults, i.e. old behaviour)
@@ -78,6 +95,10 @@ export function buildBrowserLaunchOptions(profile, { parseProxy, log, extraArgs 
     // Playwright size the window to match, and --window-size would fight it.
     if (options.viewport === null && !options.args.some((a) => a.startsWith('--window-size'))) {
         options.args.push(`--window-size=${BROWSER_WINDOW_WIDTH},${BROWSER_WINDOW_HEIGHT}`);
+    }
+    const scaleFactor = resolveDeviceScaleFactor();
+    if (scaleFactor !== null && !options.args.some((a) => a.startsWith('--force-device-scale-factor'))) {
+        options.args.push(`--force-device-scale-factor=${scaleFactor}`);
     }
 
     if (profile && profile.proxy && profile.use_proxy !== 0 && typeof parseProxy === 'function') {
@@ -171,10 +192,11 @@ export async function launchProfileBrowser(userDataDir, profile, browserOptions)
 }
 
 /**
- * A profile that has been opened before reopens at the window size Chrome saved in its
- * user-data dir, which overrides --window-size. Grow it back to the standard size —
- * per dimension, so a window the user already made larger is never shrunk. A maximized
- * window is left alone. Never throws: sizing must not stop an upload.
+ * A profile that has been opened before reopens at the size and state Chrome saved in its
+ * user-data dir, which overrides --window-size: a profile left maximized, or dragged
+ * larger once, comes back that way forever. Put it back to exactly the standard size, so
+ * every profile on every machine opens the same. Never throws: sizing must not stop an
+ * upload.
  */
 async function applyStandardWindowSize(context) {
     try {
@@ -182,13 +204,14 @@ async function applyStandardWindowSize(context) {
         const cdp = await context.newCDPSession(page);
         try {
             const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
-            if (bounds.windowState === 'normal') {
-                const width = Math.max(bounds.width, BROWSER_WINDOW_WIDTH);
-                const height = Math.max(bounds.height, BROWSER_WINDOW_HEIGHT);
-                if (width !== bounds.width || height !== bounds.height) {
-                    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width, height } });
-                }
+            // A maximized or fullscreen window ignores width and height, so restore it first.
+            if (bounds.windowState !== 'normal') {
+                await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
             }
+            await cdp.send('Browser.setWindowBounds', {
+                windowId,
+                bounds: { width: BROWSER_WINDOW_WIDTH, height: BROWSER_WINDOW_HEIGHT }
+            });
         } finally {
             await cdp.detach().catch(() => { });
         }

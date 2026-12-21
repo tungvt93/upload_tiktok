@@ -11,6 +11,7 @@ import {
     buildBrowserLaunchOptions,
     usesPatchright,
     resolveBrowserEngine,
+    resolveDeviceScaleFactor,
     BROWSER_WINDOW_WIDTH,
     BROWSER_WINDOW_HEIGHT
 } from '../browser-launch.js';
@@ -52,7 +53,8 @@ test('buildBrowserLaunchOptions: base shape, sandbox on, ignore list applied', (
     assert.equal(opts.chromiumSandbox, true);
     assert.deepEqual(opts.args, [
         '--disable-blink-features=AutomationControlled',
-        `--window-size=${BROWSER_WINDOW_WIDTH},${BROWSER_WINDOW_HEIGHT}`
+        `--window-size=${BROWSER_WINDOW_WIDTH},${BROWSER_WINDOW_HEIGHT}`,
+        '--force-device-scale-factor=1'
     ]);
     assert.deepEqual(opts.ignoreDefaultArgs, [...STEALTH_IGNORE_DEFAULT_ARGS]);
     assert.equal(opts.proxy, undefined);
@@ -76,6 +78,42 @@ test('buildBrowserLaunchOptions: an explicit viewport suppresses --window-size',
     const opts = buildBrowserLaunchOptions(null, { viewport: { width: 1366, height: 768 } });
     assert.ok(!opts.args.some((a) => a.startsWith('--window-size')));
     assert.deepEqual(opts.viewport, { width: 1366, height: 768 });
+});
+
+test('resolveDeviceScaleFactor: unset → 1, so the standard size means the same everywhere', () => {
+    assert.equal(resolveDeviceScaleFactor(undefined), 1);
+    assert.equal(resolveDeviceScaleFactor(''), 1);
+});
+
+test('resolveDeviceScaleFactor: "0" / "auto" / "off" → follow the machine\'s own scaling', () => {
+    for (const value of ['0', 'auto', 'AUTO', 'off', 'false']) {
+        assert.equal(resolveDeviceScaleFactor(value), null, value);
+    }
+});
+
+test('resolveDeviceScaleFactor: an explicit number is kept, junk falls back to 1', () => {
+    assert.equal(resolveDeviceScaleFactor('1.25'), 1.25);
+    assert.equal(resolveDeviceScaleFactor('2'), 2);
+    assert.equal(resolveDeviceScaleFactor('-1'), 1);
+    assert.equal(resolveDeviceScaleFactor('abc'), 1);
+});
+
+test('buildBrowserLaunchOptions: the scale factor is pinned, and a caller-supplied one wins', () => {
+    assert.ok(buildBrowserLaunchOptions(null, {}).args.includes('--force-device-scale-factor=1'));
+    const opts = buildBrowserLaunchOptions(null, { extraArgs: ['--force-device-scale-factor=1.5'] });
+    assert.deepEqual(
+        opts.args.filter((a) => a.startsWith('--force-device-scale-factor')),
+        ['--force-device-scale-factor=1.5']
+    );
+});
+
+test('buildBrowserLaunchOptions: BROWSER_DEVICE_SCALE_FACTOR=auto leaves scaling to Windows', () => {
+    process.env.BROWSER_DEVICE_SCALE_FACTOR = 'auto';
+    try {
+        assert.ok(!buildBrowserLaunchOptions(null, {}).args.some((a) => a.startsWith('--force-device-scale-factor')));
+    } finally {
+        delete process.env.BROWSER_DEVICE_SCALE_FACTOR;
+    }
 });
 
 test('buildBrowserLaunchOptions: env "0" omits ignoreDefaultArgs entirely', () => {
@@ -108,7 +146,11 @@ test('buildBrowserLaunchOptions: extraArgs and viewport pass through', () => {
         extraArgs: ['--window-size=1440,900'],
         viewport: { width: 1440, height: 900 }
     });
-    assert.deepEqual(opts.args, ['--disable-blink-features=AutomationControlled', '--window-size=1440,900']);
+    assert.deepEqual(opts.args, [
+        '--disable-blink-features=AutomationControlled',
+        '--window-size=1440,900',
+        '--force-device-scale-factor=1'
+    ]);
     assert.deepEqual(opts.viewport, { width: 1440, height: 900 });
 });
 
