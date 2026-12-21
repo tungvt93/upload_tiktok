@@ -10,7 +10,9 @@ import {
     resolveIgnoreDefaultArgs,
     buildBrowserLaunchOptions,
     usesPatchright,
-    resolveBrowserEngine
+    resolveBrowserEngine,
+    BROWSER_WINDOW_WIDTH,
+    BROWSER_WINDOW_HEIGHT
 } from '../browser-launch.js';
 
 const parseProxy = (str) => (str ? { server: `http://${str}`, username: 'u', password: 'p' } : null);
@@ -48,10 +50,32 @@ test('buildBrowserLaunchOptions: base shape, sandbox on, ignore list applied', (
     const opts = buildBrowserLaunchOptions(null, {});
     assert.equal(opts.headless, false);
     assert.equal(opts.chromiumSandbox, true);
-    assert.deepEqual(opts.args, ['--disable-blink-features=AutomationControlled']);
+    assert.deepEqual(opts.args, [
+        '--disable-blink-features=AutomationControlled',
+        `--window-size=${BROWSER_WINDOW_WIDTH},${BROWSER_WINDOW_HEIGHT}`
+    ]);
     assert.deepEqual(opts.ignoreDefaultArgs, [...STEALTH_IGNORE_DEFAULT_ARGS]);
     assert.equal(opts.proxy, undefined);
-    assert.equal(opts.viewport, undefined);
+    // null, not undefined: no viewport emulation, so the page is the real window.
+    assert.equal(opts.viewport, null);
+});
+
+test('buildBrowserLaunchOptions: standard window size is the default, not a hardcode', () => {
+    assert.ok(BROWSER_WINDOW_WIDTH > 0 && BROWSER_WINDOW_HEIGHT > 0);
+    const opts = buildBrowserLaunchOptions(null, {});
+    assert.ok(opts.args.includes(`--window-size=${BROWSER_WINDOW_WIDTH},${BROWSER_WINDOW_HEIGHT}`));
+});
+
+test('buildBrowserLaunchOptions: a caller-supplied --window-size wins', () => {
+    const opts = buildBrowserLaunchOptions(null, { extraArgs: ['--window-size=800,600'] });
+    assert.deepEqual(opts.args.filter((a) => a.startsWith('--window-size')), ['--window-size=800,600']);
+});
+
+test('buildBrowserLaunchOptions: an explicit viewport suppresses --window-size', () => {
+    // Playwright sizes the window to the viewport; --window-size would fight it.
+    const opts = buildBrowserLaunchOptions(null, { viewport: { width: 1366, height: 768 } });
+    assert.ok(!opts.args.some((a) => a.startsWith('--window-size')));
+    assert.deepEqual(opts.viewport, { width: 1366, height: 768 });
 });
 
 test('buildBrowserLaunchOptions: env "0" omits ignoreDefaultArgs entirely', () => {

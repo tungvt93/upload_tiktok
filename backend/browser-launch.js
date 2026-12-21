@@ -32,6 +32,12 @@ import { resolveProxyGeo } from './proxy-geo.js';
 
 const DISABLED_VALUES = new Set(['0', 'false', 'off', 'no']);
 
+// One standard window size for every profile we open (override with
+// BROWSER_WINDOW_WIDTH / BROWSER_WINDOW_HEIGHT). Chrome clamps this to the screen's
+// work area, so a value taller than the display is safe.
+export const BROWSER_WINDOW_WIDTH = Number(process.env.BROWSER_WINDOW_WIDTH) || 1400;
+export const BROWSER_WINDOW_HEIGHT = Number(process.env.BROWSER_WINDOW_HEIGHT) || 1080;
+
 /**
  * Resolve the ignore list from the STEALTH_IGNORE_DEFAULT_ARGS env var:
  *   unset / "1" / "true"  → default list above
@@ -53,7 +59,10 @@ export function resolveIgnoreDefaultArgs(envValue = process.env.STEALTH_IGNORE_D
  * @param {Function}    opts.parseProxy  proxy string → Playwright proxy config
  * @param {Function}    [opts.log]       receives a "Using proxy: ..." line when a proxy is applied
  * @param {string[]}    [opts.extraArgs] additional Chrome args (e.g. --window-size)
- * @param {object}      [opts.viewport]  Playwright viewport option
+ * @param {object|null} [opts.viewport]  Playwright viewport option. Omitted means
+ *   `null` (no emulation: the page is exactly the real window, so screen / innerWidth /
+ *   outerWidth agree). Playwright's own default would be an emulated 1280x720, which
+ *   renders the page at a size unrelated to the window and looks zoomed.
  */
 export function buildBrowserLaunchOptions(profile, { parseProxy, log, extraArgs = [], viewport } = {}) {
     const ignoreDefaultArgs = resolveIgnoreDefaultArgs();
@@ -64,7 +73,12 @@ export function buildBrowserLaunchOptions(profile, { parseProxy, log, extraArgs 
         args: ['--disable-blink-features=AutomationControlled', ...extraArgs]
     };
     if (ignoreDefaultArgs.length > 0) options.ignoreDefaultArgs = ignoreDefaultArgs;
-    if (viewport) options.viewport = viewport;
+    options.viewport = viewport === undefined ? null : viewport;
+    // Only size the window ourselves in real-window mode; an explicit viewport makes
+    // Playwright size the window to match, and --window-size would fight it.
+    if (options.viewport === null && !options.args.some((a) => a.startsWith('--window-size'))) {
+        options.args.push(`--window-size=${BROWSER_WINDOW_WIDTH},${BROWSER_WINDOW_HEIGHT}`);
+    }
 
     if (profile && profile.proxy && profile.use_proxy !== 0 && typeof parseProxy === 'function') {
         const proxyConfig = parseProxy(profile.proxy);
@@ -151,5 +165,34 @@ export async function launchProfileBrowser(userDataDir, profile, browserOptions)
     const chromium = (engine === 'patchright' || engine === 'kernel')
         ? (await import('patchright')).chromium
         : playwrightChromium;
-    return chromium.launchPersistentContext(userDataDir, options);
+    const context = await chromium.launchPersistentContext(userDataDir, options);
+    if (options.viewport === null) await applyStandardWindowSize(context);
+    return context;
+}
+
+/**
+ * A profile that has been opened before reopens at the window size Chrome saved in its
+ * user-data dir, which overrides --window-size. Grow it back to the standard size —
+ * per dimension, so a window the user already made larger is never shrunk. A maximized
+ * window is left alone. Never throws: sizing must not stop an upload.
+ */
+async function applyStandardWindowSize(context) {
+    try {
+        const page = context.pages()[0] || await context.newPage();
+        const cdp = await context.newCDPSession(page);
+        try {
+            const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+            if (bounds.windowState === 'normal') {
+                const width = Math.max(bounds.width, BROWSER_WINDOW_WIDTH);
+                const height = Math.max(bounds.height, BROWSER_WINDOW_HEIGHT);
+                if (width !== bounds.width || height !== bounds.height) {
+                    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width, height } });
+                }
+            }
+        } finally {
+            await cdp.detach().catch(() => { });
+        }
+    } catch (err) {
+        console.warn(`[browser-launch] could not apply standard window size: ${err.message}`);
+    }
 }
