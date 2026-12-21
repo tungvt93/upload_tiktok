@@ -6486,7 +6486,39 @@ app.get('/api/login-tiktok/status/:profileId', (req, res) => {
     });
 });
 
-app.post('/api/distribution/distribute', (req, res) => {
+// Every filesystem call here is async on purpose. The scan and the copies run against
+// whatever drive the user points at, and a drive that answers slowly (or not at all)
+// used to block Node's event loop, which froze the whole backend — no logs, no HTTP
+// response, nothing but the three warnings already printed. Async work happens on the
+// threadpool, so the server stays alive and can report what went wrong.
+app.post('/api/distribution/distribute', async (req, res) => {
+    const fsp = fs.promises;
+    // A sick folder can leave a filesystem call unanswered forever. Cap each one so a
+    // single bad folder costs seconds instead of the whole run.
+    const SCAN_TIMEOUT_MS = Number(process.env.DISTRIBUTION_SCAN_TIMEOUT_MS) || 20000;
+    const MAX_SCAN_DEPTH = Number(process.env.DISTRIBUTION_MAX_DEPTH) || 12;
+    const withTimeout = (promise, ms, label) => {
+        let timer;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(
+                () => reject(Object.assign(new Error(`${label}: quá ${ms}ms không phản hồi`), { code: 'ETIMEDOUT' })),
+                ms
+            );
+        });
+        // clearTimeout in finally is what keeps the pending timer from holding the
+        // process open; unref() must not be used here or the timeout never fires when
+        // the stalled filesystem call is the only thing left.
+        return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    };
+    const exists = async (p) => {
+        try {
+            await fsp.access(p);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+
     try {
         const { groupId, videosPerProfile } = req.body;
         const deleteSource = req.body.deleteSource === true; // default: copy, keep originals
@@ -6506,11 +6538,17 @@ app.post('/api/distribution/distribute', (req, res) => {
             return res.status(400).json({ error: 'Số lượng video mỗi profile phải >= 1' });
         }
 
-        // Check source folder exists
-        if (!fs.existsSync(sourceFolder)) {
-            return res.status(400).json({ error: 'Thư mục nguồn không tồn tại' });
+        // Check the source folder exists and answers
+        let sourceStat;
+        try {
+            sourceStat = await withTimeout(fsp.stat(sourceFolder), SCAN_TIMEOUT_MS, sourceFolder);
+        } catch (statErr) {
+            return res.status(400).json({
+                error: statErr.code === 'ENOENT'
+                    ? 'Thư mục nguồn không tồn tại'
+                    : `Không đọc được thư mục nguồn: ${sourceFolder} (${statErr.code || 'UNKNOWN'})`
+            });
         }
-        const sourceStat = fs.statSync(sourceFolder);
         if (!sourceStat.isDirectory()) {
             return res.status(400).json({ error: 'Đường dẫn nguồn không phải là thư mục' });
         }
@@ -6551,35 +6589,35 @@ app.post('/api/distribution/distribute', (req, res) => {
             normDir(p.video_folder || path.join(UPLOADS_DIR, p.profile_name))
         ));
         const videoFiles = [];
-        // Folders we could not enumerate, and videos we could not place. Both end up as
-        // unexplained "missing" videos unless they are reported back to the caller.
+        // Folders we could not enumerate, videos we could not place, and profiles whose
+        // destination folder is unusable. All three end up as unexplained "missing"
+        // videos unless they are reported back to the caller.
         const unreadableFolders = [];
         const failedVideos = [];
         const failedProfiles = [];
         // Enumerate with opendir, which on Windows goes through FindFirstFile.
-        const openDirEntries = (dir) => {
-            const handle = fs.opendirSync(dir);
+        const openDirEntries = async (dir) => {
             const entries = [];
+            const handle = await fsp.opendir(dir);
             try {
-                for (let entry = handle.readSync(); entry !== null; entry = handle.readSync()) {
-                    entries.push(entry);
-                }
+                for await (const entry of handle) entries.push(entry);
             } finally {
-                handle.closeSync();
+                await handle.close().catch(() => { }); // the iterator may have closed it already
             }
             return entries;
         };
-        // readdirSync enumerates with NtQueryDirectoryFile on Windows, and some storage
+        // readdir enumerates with NtQueryDirectoryFile on Windows, and some storage
         // drivers and filesystem filters fail that call with a status Node cannot
         // translate ("UNKNOWN: unknown error, scandir"). Retry the same folder through
         // opendir before writing it off: it often still lists the files.
-        const readFolder = (dir) => {
+        const readFolder = async (dir) => {
             try {
-                return fs.readdirSync(dir, { withFileTypes: true });
+                return await withTimeout(fsp.readdir(dir, { withFileTypes: true }), SCAN_TIMEOUT_MS, dir);
             } catch (readErr) {
+                if (readErr.code === 'ETIMEDOUT') throw readErr; // a stalled drive won't answer opendir either
                 let entries;
                 try {
-                    entries = openDirEntries(dir);
+                    entries = await withTimeout(openDirEntries(dir), SCAN_TIMEOUT_MS, dir);
                 } catch {
                     throw readErr; // the fallback adds nothing; report the original failure
                 }
@@ -6587,53 +6625,68 @@ app.post('/api/distribution/distribute', (req, res) => {
                 return entries;
             }
         };
-        const scanDir = (dir) => {
+
+        // Breadth-first and iterative, with a depth cap: a folder tree that turns out to
+        // be far deeper than expected is bounded instead of running until it looks hung.
+        const scanStart = Date.now();
+        let foldersScanned = 0;
+        const queue = [{ dir: sourceFolder, depth: 0 }];
+        while (queue.length > 0) {
+            const { dir, depth } = queue.shift();
             let entries;
             try {
-                entries = readFolder(dir);
+                entries = await readFolder(dir);
             } catch (scanErr) {
                 unreadableFolders.push({ folder: dir, code: scanErr.code || 'UNKNOWN', message: scanErr.message });
                 console.warn(`[Distribution] Cannot read ${dir}: ${scanErr.message} — bỏ qua folder này, tiếp tục các folder khác`);
-                return;
+                continue;
             }
+            foldersScanned++;
             for (const entry of entries) {
                 const fullPath = path.join(dir, entry.name);
                 if (entry.isDirectory()) {
                     if (entry.name.startsWith('.') || excludedDirs.has(normDir(fullPath))) continue;
-                    scanDir(fullPath);
+                    if (depth >= MAX_SCAN_DEPTH) {
+                        console.warn(`[Distribution] Dừng ở độ sâu ${MAX_SCAN_DEPTH}, không quét tiếp: ${fullPath}`);
+                        continue;
+                    }
+                    queue.push({ dir: fullPath, depth: depth + 1 });
                 } else if (entry.isFile() && VIDEO_EXTENSIONS.includes(path.extname(entry.name).toLowerCase())) {
                     videoFiles.push({ name: entry.name, fullPath });
                 }
             }
-        };
-        scanDir(sourceFolder);
+            if (foldersScanned % 50 === 0) {
+                console.log(`[Distribution] đã quét ${foldersScanned} folder, ${videoFiles.length} video, còn ${queue.length} folder chờ`);
+            }
+        }
+        console.log(`[Distribution] quét xong: ${foldersScanned} folder, ${videoFiles.length} video, ${unreadableFolders.length} folder lỗi, ${((Date.now() - scanStart) / 1000).toFixed(1)}s`);
 
         // Move a file, falling back to copy+delete when source and destination are on
-        // different drives (fs.renameSync throws EXDEV across devices on Windows).
-        const moveFile = (src, dest) => {
+        // different drives (rename throws EXDEV across devices on Windows).
+        const moveFile = async (src, dest) => {
             if (!deleteSource) {
-                fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+                await fsp.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
                 return;
             }
             try {
-                fs.renameSync(src, dest);
+                await fsp.rename(src, dest);
             } catch (err) {
                 if (err.code !== 'EXDEV' && err.code !== 'EPERM') throw err;
-                fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+                await fsp.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
                 try {
-                    fs.unlinkSync(src);
+                    await fsp.unlink(src);
                 } catch (unlinkErr) {
-                    fs.unlinkSync(dest); // roll back so the video isn't duplicated
+                    await fsp.unlink(dest); // roll back so the video isn't duplicated
                     throw unlinkErr;
                 }
             }
         };
         // Videos from different subfolders can share a name: never overwrite at the destination
-        const uniqueDest = (destDir, fileName) => {
+        const uniqueDest = async (destDir, fileName) => {
             const ext = path.extname(fileName);
             const base = path.basename(fileName, ext);
             let candidate = path.join(destDir, fileName);
-            for (let n = 1; fs.existsSync(candidate); n++) {
+            for (let n = 1; await exists(candidate); n++) {
                 candidate = path.join(destDir, `${base}_${n}${ext}`);
             }
             return candidate;
@@ -6670,6 +6723,7 @@ app.post('/api/distribution/distribute', (req, res) => {
         }
 
         // Round-robin distribution
+        const copyStart = Date.now();
         while (videoIndex < videoFiles.length) {
             let assigned = false;
             for (const pc of profileCounts) {
@@ -6683,10 +6737,8 @@ app.post('/api/distribution/distribute', (req, res) => {
                 // halfway. Drop just this profile and let the others keep receiving videos.
                 let destFile;
                 try {
-                    if (!fs.existsSync(destDir)) {
-                        fs.mkdirSync(destDir, { recursive: true });
-                    }
-                    destFile = uniqueDest(destDir, video.name);
+                    await fsp.mkdir(destDir, { recursive: true });
+                    destFile = await uniqueDest(destDir, video.name);
                 } catch (destErr) {
                     pc.broken = true;
                     failedProfiles.push({ profileName: pc.profile_name, folder: destDir, code: destErr.code || 'UNKNOWN', message: destErr.message });
@@ -6694,9 +6746,11 @@ app.post('/api/distribution/distribute', (req, res) => {
                     continue;
                 }
 
-                // Move file
+                // Logged before the copy, not after: if a copy stalls on a failing drive,
+                // this line is what tells us which file it stalled on.
+                console.log(`[Distribution] ${pc.profile_name} <- ${video.name}`);
                 try {
-                    moveFile(video.fullPath, destFile);
+                    await moveFile(video.fullPath, destFile);
                     pc.count++;
                     totalDistributed++;
                     videoIndex++;
@@ -6708,10 +6762,11 @@ app.post('/api/distribution/distribute', (req, res) => {
                     assigned = true;
                 }
             }
-            if (!assigned) break; // All profiles have reached their target
+            if (!assigned) break; // All profiles have reached their target, or can't take any
         }
 
         const missing = totalExpected - totalDistributed;
+        console.log(`[Distribution] xong: ${totalDistributed}/${totalExpected} video, ${failedProfiles.length} profile lỗi, ${failedVideos.length} video lỗi, ${((Date.now() - copyStart) / 1000).toFixed(1)}s`);
 
         res.json({
             profiles: profileCounts.map(p => ({
