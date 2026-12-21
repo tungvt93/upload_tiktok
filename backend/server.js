@@ -6751,12 +6751,20 @@ app.get('/api/login-tiktok/status/:profileId', (req, res) => {
 
 app.post('/api/distribution/distribute', (req, res) => {
     try {
-        const { groupId, sourceFolder, videosPerProfile } = req.body;
+        const { groupId, videosPerProfile } = req.body;
+        const deleteSource = req.body.deleteSource === true; // default: copy, keep originals
+        let { sourceFolder } = req.body;
 
         // Validate inputs
         if (!sourceFolder || typeof sourceFolder !== 'string') {
             return res.status(400).json({ error: 'Folder Nguồn không được để trống' });
         }
+        // Normalize: trim, strip surrounding quotes (Windows "Copy as path"), resolve to absolute
+        sourceFolder = sourceFolder.trim().replace(/^["']+|["']+$/g, '').trim();
+        if (!sourceFolder) {
+            return res.status(400).json({ error: 'Folder Nguồn không được để trống' });
+        }
+        sourceFolder = path.resolve(sourceFolder);
         if (!videosPerProfile || !Number.isInteger(videosPerProfile) || videosPerProfile < 1) {
             return res.status(400).json({ error: 'Số lượng video mỗi profile phải >= 1' });
         }
@@ -6798,14 +6806,67 @@ app.post('/api/distribution/distribute', (req, res) => {
             return res.status(400).json({ error: 'Không có profile nào trong nhóm đã chọn' });
         }
 
-        // Scan source folder for video files
+        // Scan source folder (and all subfolders) for video files
         const VIDEO_EXTENSIONS = ['.mp4', '.mov', '.avi', '.mkv', '.webm'];
-        const videoFiles = fs.readdirSync(sourceFolder)
-            .filter(f => VIDEO_EXTENSIONS.includes(path.extname(f).toLowerCase()))
-            .map(f => ({ name: f, fullPath: path.join(sourceFolder, f) }));
+        const normDir = (p) => path.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
+        // Don't pick up videos already sitting in a target profile's folder
+        const excludedDirs = new Set(targetProfiles.map(p =>
+            normDir(p.video_folder || path.join(UPLOADS_DIR, p.profile_name))
+        ));
+        const videoFiles = [];
+        const scanDir = (dir) => {
+            let entries;
+            try {
+                entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch (scanErr) {
+                console.warn(`[Distribution] Cannot read ${dir}: ${scanErr.message}`);
+                return;
+            }
+            for (const entry of entries) {
+                const fullPath = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                    if (entry.name.startsWith('.') || excludedDirs.has(normDir(fullPath))) continue;
+                    scanDir(fullPath);
+                } else if (entry.isFile() && VIDEO_EXTENSIONS.includes(path.extname(entry.name).toLowerCase())) {
+                    videoFiles.push({ name: entry.name, fullPath });
+                }
+            }
+        };
+        scanDir(sourceFolder);
+
+        // Move a file, falling back to copy+delete when source and destination are on
+        // different drives (fs.renameSync throws EXDEV across devices on Windows).
+        const moveFile = (src, dest) => {
+            if (!deleteSource) {
+                fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+                return;
+            }
+            try {
+                fs.renameSync(src, dest);
+            } catch (err) {
+                if (err.code !== 'EXDEV' && err.code !== 'EPERM') throw err;
+                fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+                try {
+                    fs.unlinkSync(src);
+                } catch (unlinkErr) {
+                    fs.unlinkSync(dest); // roll back so the video isn't duplicated
+                    throw unlinkErr;
+                }
+            }
+        };
+        // Videos from different subfolders can share a name: never overwrite at the destination
+        const uniqueDest = (destDir, fileName) => {
+            const ext = path.extname(fileName);
+            const base = path.basename(fileName, ext);
+            let candidate = path.join(destDir, fileName);
+            for (let n = 1; fs.existsSync(candidate); n++) {
+                candidate = path.join(destDir, `${base}_${n}${ext}`);
+            }
+            return candidate;
+        };
 
         if (videoFiles.length === 0) {
-            return res.status(400).json({ error: 'Không tìm thấy file video nào trong folder nguồn' });
+            return res.status(400).json({ error: `Không tìm thấy file video nào trong folder nguồn (kể cả folder con): ${sourceFolder}` });
         }
 
         const totalExpected = targetProfiles.length * videosPerProfile;
@@ -6835,16 +6896,15 @@ app.post('/api/distribution/distribute', (req, res) => {
 
                 const video = videoFiles[videoIndex];
                 const destDir = pc.video_folder || path.join(UPLOADS_DIR, pc.profile_name);
-                const destFile = path.join(destDir, video.name);
-
                 // Create destination directory if it doesn't exist
                 if (!fs.existsSync(destDir)) {
                     fs.mkdirSync(destDir, { recursive: true });
                 }
+                const destFile = uniqueDest(destDir, video.name);
 
                 // Move file
                 try {
-                    fs.renameSync(video.fullPath, destFile);
+                    moveFile(video.fullPath, destFile);
                     pc.count++;
                     totalDistributed++;
                     videoIndex++;
@@ -6869,7 +6929,8 @@ app.post('/api/distribution/distribute', (req, res) => {
             })),
             totalDistributed,
             totalExpected,
-            missing
+            missing,
+            deletedSource: deleteSource
         });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message });
