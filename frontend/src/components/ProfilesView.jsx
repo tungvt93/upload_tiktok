@@ -167,7 +167,6 @@ const ProfilesView = ({
   updateProfileNeedContentCheck,
   updateProfileUseFingerprint,
   updateProfileKernel,
-  updateProfileBrowserMode,
   resetProfileFingerprint,
   handleSelectAvatar,
   handleUpdateMusicSearchTerm
@@ -570,7 +569,6 @@ const ProfilesView = ({
         onUpdateNeedContentCheck={updateProfileNeedContentCheck}
         onUpdateUseFingerprint={updateProfileUseFingerprint}
         onUpdateKernel={updateProfileKernel}
-        onUpdateBrowserMode={updateProfileBrowserMode}
         onResetFingerprint={resetProfileFingerprint}
         onSelectAvatar={handleSelectAvatar}
         selectedAvatarPath={editingProfileId ? (avatarSelections[editingProfileId] || '') : ''}

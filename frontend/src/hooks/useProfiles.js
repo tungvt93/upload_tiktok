@@ -1076,23 +1076,6 @@ const useProfiles = () => {
     }
   };
 
-  const updateProfileBrowserMode = async (id, mode) => {
-    if (processingRef.current.has(id)) return;
-    setProfiles((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, browser_mode: mode } : p))
-    );
-    processingRef.current.add(id);
-    try {
-      await axios.patch(`/api/profiles/${id}`, { browser_mode: mode });
-      await fetchData();
-    } catch (err) {
-      console.error(err);
-      await fetchData();
-    } finally {
-      processingRef.current.delete(id);
-    }
-  };
-
   const updateProfileKernel = async (id, kernelPath) => {
     if (processingRef.current.has(id)) return;
     const value = kernelPath || null;
@@ -1571,7 +1554,6 @@ const useProfiles = () => {
     updateProfileNeedContentCheck,
     updateProfileUseFingerprint,
     updateProfileKernel,
-    updateProfileBrowserMode,
     resetProfileFingerprint,
     updateProfileAutoIncrementSchedule,
     updateProfileScheduleInterval,

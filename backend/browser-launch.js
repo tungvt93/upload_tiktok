@@ -30,8 +30,6 @@ import { resolveKernelExecutable, readKernelVersion } from './kernel-manager.js'
 import { isGpmKernel, ensureGpmConfig, validateGpmConfig, applyProxyGeo, writeGpmConfig, gpmLaunchArgs } from './gpm-config.js';
 import { resolveProxyGeo } from './proxy-geo.js';
 import { needsForwarder, startProxyForwarder } from './proxy-forwarder.js';
-import { isSsmaMode, spawnOrbita, needsCookieSeed, orbitaDataDir } from './orbita-mode.js';
-import { enableHumanMouse } from './human-mouse.js';
 
 const DISABLED_VALUES = new Set(['0', 'false', 'off', 'no']);
 
@@ -142,7 +140,6 @@ export async function prepareGpmKernelProfile(engine, options, userDataDir, prof
 }
 
 export async function launchProfileBrowser(userDataDir, profile, browserOptions) {
-    if (isSsmaMode(profile)) return launchSsmaBrowser(userDataDir, profile, browserOptions);
     const { engine, options } = resolveBrowserEngine(profile, browserOptions);
     const gpmConfig = await prepareGpmKernelProfile(engine, options, userDataDir, profile);
     // Installed Chrome must never see the proxy's login request, or it shows its own dialog.
@@ -160,41 +157,6 @@ export async function launchProfileBrowser(userDataDir, profile, browserOptions)
     if (forwarder) context.once('close', forwarder.close);
     if (gpmConfig) await widenGpmWindow(context);
     return context;
-}
-
-// SSMA-style mode. Like SSMATool, the browser is started as a plain process and the driver
-// attaches to it afterwards, so it runs without the switches a driver-launched browser gets.
-async function launchSsmaBrowser(userDataDir, profile, browserOptions = {}) {
-    const orbita = await spawnOrbita(userDataDir, profile, browserOptions.proxy, undefined, { automation: true });
-    try {
-        const browser = await chromium.connectOverCDP(orbita.endpoint);
-        const context = browser.contexts()[0];
-        // Closing an attached context only drops the connection: end the process instead.
-        context.close = () => orbita.close();
-        enableHumanMouse(context);
-        return context;
-    } catch (err) {
-        await orbita.close();
-        throw err;
-    }
-}
-
-/**
- * Open an SSMA-mode profile for manual use, with no automation channel.
- * Stored cookies can only be added through automation, so when they are new a short
- * automated session adds them first and closes before the real window opens.
- */
-export async function openSsmaManually(userDataDir, profile, browserOptions, { url, injectCookies }) {
-    const dataDir = orbitaDataDir(userDataDir);
-    if (needsCookieSeed(dataDir, profile)) {
-        const context = await launchSsmaBrowser(userDataDir, profile, browserOptions);
-        try {
-            await injectCookies(context); // records the seed itself, only when it worked
-        } finally {
-            await context.close();
-        }
-    }
-    return spawnOrbita(userDataDir, profile, browserOptions.proxy, url);
 }
 
 // Upload always prefers installed Chrome. A valid custom kernel still takes priority.
