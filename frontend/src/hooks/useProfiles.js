@@ -1284,6 +1284,10 @@ const useProfiles = () => {
       if (failed.length > 0) {
         reasons.push(`${failed.length} video copy lỗi (${failed[0].code})`);
       }
+      const badProfiles = res.data.failedProfiles || [];
+      if (badProfiles.length > 0) {
+        reasons.push(`${badProfiles.length} profile bị bỏ qua vì folder đích không dùng được (${badProfiles[0].profileName} — ${badProfiles[0].code})`);
+      }
       const why = reasons.length > 0 ? ` Nguyên nhân: ${reasons.join('; ')}.` : '';
       if (res.data.missing > 0 || reasons.length > 0) {
         setMessage({ type: 'warning', text: `Đã phân phối ${res.data.totalDistributed}/${res.data.totalExpected} video. Thiếu ${res.data.missing} video.${why}` });

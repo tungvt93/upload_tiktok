@@ -6555,13 +6555,45 @@ app.post('/api/distribution/distribute', (req, res) => {
         // unexplained "missing" videos unless they are reported back to the caller.
         const unreadableFolders = [];
         const failedVideos = [];
+        const failedProfiles = [];
+        // Enumerate with opendir, which on Windows goes through FindFirstFile.
+        const openDirEntries = (dir) => {
+            const handle = fs.opendirSync(dir);
+            const entries = [];
+            try {
+                for (let entry = handle.readSync(); entry !== null; entry = handle.readSync()) {
+                    entries.push(entry);
+                }
+            } finally {
+                handle.closeSync();
+            }
+            return entries;
+        };
+        // readdirSync enumerates with NtQueryDirectoryFile on Windows, and some storage
+        // drivers and filesystem filters fail that call with a status Node cannot
+        // translate ("UNKNOWN: unknown error, scandir"). Retry the same folder through
+        // opendir before writing it off: it often still lists the files.
+        const readFolder = (dir) => {
+            try {
+                return fs.readdirSync(dir, { withFileTypes: true });
+            } catch (readErr) {
+                let entries;
+                try {
+                    entries = openDirEntries(dir);
+                } catch {
+                    throw readErr; // the fallback adds nothing; report the original failure
+                }
+                console.warn(`[Distribution] ${dir}: readdir lỗi (${readErr.code}), đọc lại bằng opendir được ${entries.length} mục`);
+                return entries;
+            }
+        };
         const scanDir = (dir) => {
             let entries;
             try {
-                entries = fs.readdirSync(dir, { withFileTypes: true });
+                entries = readFolder(dir);
             } catch (scanErr) {
                 unreadableFolders.push({ folder: dir, code: scanErr.code || 'UNKNOWN', message: scanErr.message });
-                console.warn(`[Distribution] Cannot read ${dir}: ${scanErr.message}`);
+                console.warn(`[Distribution] Cannot read ${dir}: ${scanErr.message} — bỏ qua folder này, tiếp tục các folder khác`);
                 return;
             }
             for (const entry of entries) {
@@ -6641,16 +6673,26 @@ app.post('/api/distribution/distribute', (req, res) => {
         while (videoIndex < videoFiles.length) {
             let assigned = false;
             for (const pc of profileCounts) {
-                if (pc.count >= pc.target) continue;
+                if (pc.count >= pc.target || pc.broken) continue;
                 if (videoIndex >= videoFiles.length) break;
 
                 const video = videoFiles[videoIndex];
                 const destDir = pc.video_folder || path.join(UPLOADS_DIR, pc.profile_name);
-                // Create destination directory if it doesn't exist
-                if (!fs.existsSync(destDir)) {
-                    fs.mkdirSync(destDir, { recursive: true });
+                // A destination we cannot create or inspect (bad path, drive not mounted,
+                // folder unreadable) used to throw out of the loop and abort the whole run
+                // halfway. Drop just this profile and let the others keep receiving videos.
+                let destFile;
+                try {
+                    if (!fs.existsSync(destDir)) {
+                        fs.mkdirSync(destDir, { recursive: true });
+                    }
+                    destFile = uniqueDest(destDir, video.name);
+                } catch (destErr) {
+                    pc.broken = true;
+                    failedProfiles.push({ profileName: pc.profile_name, folder: destDir, code: destErr.code || 'UNKNOWN', message: destErr.message });
+                    console.error(`[Distribution] Bỏ qua profile ${pc.profile_name}: không dùng được folder ${destDir}: ${destErr.message}`);
+                    continue;
                 }
-                const destFile = uniqueDest(destDir, video.name);
 
                 // Move file
                 try {
@@ -6683,7 +6725,8 @@ app.post('/api/distribution/distribute', (req, res) => {
             missing,
             deletedSource: deleteSource,
             unreadableFolders,
-            failedVideos
+            failedVideos,
+            failedProfiles
         });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message });

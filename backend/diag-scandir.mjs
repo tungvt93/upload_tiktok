@@ -37,7 +37,22 @@ if (process.platform === 'win32') {
 } else {
     console.log(`  ${'readdirSync \\\\?\\ prefix'.padEnd(28)} SKIP  (chỉ áp dụng trên Windows)`);
 }
-show('opendirSync', () => { fs.opendirSync(TARGET).closeSync(); return 'opened'; });
+// Quan trọng: opendir trên Windows dùng FindFirstFile, còn readdirSync dùng
+// NtQueryDirectoryFile. Nếu opendir liệt kê được file trong khi readdirSync fail thì
+// folder KHÔNG hỏng — chỉ là đường readdir bị driver/filter chặn, và app có thể đọc
+// bằng đường này. Vì vậy phải đọc thật chứ không chỉ mở rồi đóng.
+show('opendir + readSync', () => {
+    const handle = fs.opendirSync(TARGET);
+    const names = [];
+    try {
+        for (let e = handle.readSync(); e !== null; e = handle.readSync()) {
+            names.push(`${e.name}${e.isDirectory() ? '/' : ''}`);
+        }
+    } finally {
+        handle.closeSync();
+    }
+    return `${names.length} entries` + (names.length ? `: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ', ...' : ''}` : '');
+});
 show('statSync', () => { const s = fs.statSync(TARGET); return `isDir=${s.isDirectory()} size=${s.size}`; });
 show('lstatSync', () => { const s = fs.lstatSync(TARGET); return `isDir=${s.isDirectory()} isSymlink=${s.isSymbolicLink()}`; });
 show('realpathSync', () => JSON.stringify(fs.realpathSync(TARGET)));
