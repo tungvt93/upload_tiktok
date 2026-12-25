@@ -29,13 +29,10 @@ import { chromium } from 'patchright';
 import { resolveKernelExecutable, readKernelVersion } from './kernel-manager.js';
 import { isGpmKernel, ensureGpmConfig, validateGpmConfig, applyProxyGeo, writeGpmConfig, gpmLaunchArgs } from './gpm-config.js';
 import { resolveProxyGeo } from './proxy-geo.js';
+import { WINDOW_WIDTH, WINDOW_HEIGHT, getScreenArea, computeScale, fitWindow } from './screen-fit.js';
 import { needsForwarder, startProxyForwarder } from './proxy-forwarder.js';
 
 const DISABLED_VALUES = new Set(['0', 'false', 'off', 'no']);
-
-// Default window size for GPM-core profiles (override with GPM_WINDOW_WIDTH / GPM_WINDOW_HEIGHT).
-export const GPM_WINDOW_WIDTH = Number(process.env.GPM_WINDOW_WIDTH) || 1400;
-export const GPM_WINDOW_HEIGHT = Number(process.env.GPM_WINDOW_HEIGHT) || 1080;
 
 /**
  * Resolve the ignore list from the STEALTH_IGNORE_DEFAULT_ARGS env var:
@@ -115,7 +112,7 @@ export async function prepareGpmKernelProfile(engine, options, userDataDir, prof
         // Chrome's own default window is narrow (~930px). Open wider, keeping the
         // usual full height (Chrome clamps the size to the screen's work area).
         if (!options.args.some((a) => a.startsWith('--window-size'))) {
-            options.args.push(`--window-size=${GPM_WINDOW_WIDTH},${GPM_WINDOW_HEIGHT}`);
+            options.args.push(`--window-size=${WINDOW_WIDTH},${WINDOW_HEIGHT}`);
         }
         if (options.viewport === undefined) options.viewport = null;
         if (created) console.log(`${tag} GPM core ${kernelVersion || ''}: created gpm_fg.dat`);
@@ -139,9 +136,16 @@ export async function prepareGpmKernelProfile(engine, options, userDataDir, prof
     }
 }
 
-export async function launchProfileBrowser(userDataDir, profile, browserOptions) {
+export async function launchProfileBrowser(userDataDir, profile, browserOptions, { getArea = getScreenArea } = {}) {
     const { engine, options } = resolveBrowserEngine(profile, browserOptions);
     const gpmConfig = await prepareGpmKernelProfile(engine, options, userDataDir, profile);
+    // Low-resolution screen: zoom the whole browser out so TikTok's editor still fits.
+    const area = await getArea();
+    const scale = computeScale(area);
+    if (scale !== null) {
+        options.args = [...(options.args || []), `--force-device-scale-factor=${scale}`];
+        console.log(`[${profile?.name ?? 'profile'}] small screen ${area.width}x${area.height}: browser scale ${scale}`);
+    }
     // Installed Chrome must never see the proxy's login request, or it shows its own dialog.
     const forwarder = engine === 'patchright' && needsForwarder(options.proxy)
         ? await startProxyForwarder(options.proxy)
@@ -155,7 +159,8 @@ export async function launchProfileBrowser(userDataDir, profile, browserOptions)
         throw err;
     }
     if (forwarder) context.once('close', forwarder.close);
-    if (gpmConfig) await widenGpmWindow(context);
+    // Any other value (undefined = 1280x720) is an emulated viewport, which sizes the window itself.
+    if (options.viewport === null) await fitWindow(context, area, scale);
     return context;
 }
 
@@ -163,22 +168,4 @@ export async function launchProfileBrowser(userDataDir, profile, browserOptions)
 export function launchUploadBrowser(userDataDir, profile, { parseProxy, log } = {}) {
     return launchProfileBrowser(userDataDir, profile,
         buildBrowserLaunchOptions(profile, { parseProxy, log }));
-}
-
-/**
- * An existing profile reopens at its saved window size, which ignores --window-size.
- * Widen it (height untouched) when it is narrower than GPM_WINDOW_WIDTH. Never throws.
- */
-async function widenGpmWindow(context) {
-    try {
-        const page = context.pages()[0] || await context.newPage();
-        const cdp = await context.newCDPSession(page);
-        const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
-        if (bounds.windowState === 'normal' && bounds.width < GPM_WINDOW_WIDTH) {
-            await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width: GPM_WINDOW_WIDTH } });
-        }
-        await cdp.detach().catch(() => {});
-    } catch (err) {
-        console.warn(`[browser-launch] could not widen GPM window: ${err.message}`);
-    }
 }
