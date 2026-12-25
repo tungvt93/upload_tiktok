@@ -29,6 +29,7 @@ import { chromium as playwrightChromium } from 'playwright';
 import { resolveKernelExecutable, readKernelVersion } from './kernel-manager.js';
 import { isGpmKernel, ensureGpmConfig, validateGpmConfig, applyProxyGeo, writeGpmConfig, gpmLaunchArgs } from './gpm-config.js';
 import { resolveProxyGeo } from './proxy-geo.js';
+import { getScreenArea, fitScale, fitBounds } from './screen-fit.js';
 
 const DISABLED_VALUES = new Set(['0', 'false', 'off', 'no']);
 
@@ -176,18 +177,41 @@ export async function prepareGpmKernelProfile(engine, options, userDataDir, prof
     }
 }
 
+const SCALE_FLAG = '--force-device-scale-factor=';
+
+/**
+ * On a screen too small for the standard window, lower the pinned scale so the whole
+ * browser is zoomed out. An explicit BROWSER_DEVICE_SCALE_FACTOR is left as it is.
+ * Returns the scale Chrome will run at.
+ */
+function fitScaleToScreen(options, area, profile) {
+    const args = options.args || [];
+    const index = args.findIndex((a) => a.startsWith(SCALE_FLAG));
+    if (index === -1) return area?.scale ?? 1;
+    const pinned = Number(args[index].slice(SCALE_FLAG.length)) || 1;
+    if ((process.env.BROWSER_DEVICE_SCALE_FACTOR ?? '').trim() !== '') return pinned;
+    const scale = fitScale(area, { width: BROWSER_WINDOW_WIDTH, height: BROWSER_WINDOW_HEIGHT }, pinned);
+    if (scale !== pinned) {
+        options.args = args.map((a, i) => (i === index ? `${SCALE_FLAG}${scale}` : a));
+        console.log(`[${profile?.name ?? 'profile'}] small screen ${area.width}x${area.height}: browser scale ${scale}`);
+    }
+    return scale;
+}
+
 /**
  * launchPersistentContext() on the engine selected for this profile.
  * Patchright is imported on first use so Playwright-only profiles never load it.
  */
-export async function launchProfileBrowser(userDataDir, profile, browserOptions) {
+export async function launchProfileBrowser(userDataDir, profile, browserOptions, { getArea = getScreenArea } = {}) {
     const { engine, options } = resolveBrowserEngine(profile, browserOptions);
+    const area = await getArea();
+    const scale = fitScaleToScreen(options, area, profile);
     await prepareGpmKernelProfile(engine, options, userDataDir, profile);
     const chromium = (engine === 'patchright' || engine === 'kernel')
         ? (await import('patchright')).chromium
         : playwrightChromium;
     const context = await chromium.launchPersistentContext(userDataDir, options);
-    if (options.viewport === null) await applyStandardWindowSize(context);
+    if (options.viewport === null) await applyStandardWindowSize(context, area, scale);
     return context;
 }
 
@@ -195,22 +219,23 @@ export async function launchProfileBrowser(userDataDir, profile, browserOptions)
  * A profile that has been opened before reopens at the size and state Chrome saved in its
  * user-data dir, which overrides --window-size: a profile left maximized, or dragged
  * larger once, comes back that way forever. Put it back to exactly the standard size, so
- * every profile on every machine opens the same. Never throws: sizing must not stop an
- * upload.
+ * every profile on every machine opens the same, but never
+ * outside the screen. Never throws: sizing must not stop an upload.
  */
-async function applyStandardWindowSize(context) {
+async function applyStandardWindowSize(context, area, scale) {
     try {
         const page = context.pages()[0] || await context.newPage();
         const cdp = await context.newCDPSession(page);
         try {
-            const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+            let { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
             // A maximized or fullscreen window ignores width and height, so restore it first.
             if (bounds.windowState !== 'normal') {
                 await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+                ({ bounds } = await cdp.send('Browser.getWindowForTarget'));
             }
             await cdp.send('Browser.setWindowBounds', {
                 windowId,
-                bounds: { width: BROWSER_WINDOW_WIDTH, height: BROWSER_WINDOW_HEIGHT }
+                bounds: fitBounds(bounds, { width: BROWSER_WINDOW_WIDTH, height: BROWSER_WINDOW_HEIGHT }, area, scale)
             });
         } finally {
             await cdp.detach().catch(() => { });
