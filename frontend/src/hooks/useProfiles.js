@@ -861,7 +861,7 @@ const useProfiles = () => {
     }
   };
 
-  // Account fields stored on the profile: recovery_email, two_fa
+  // Account fields stored on the profile: recovery_email, two_fa, refresh_token, client_id
   const updateProfileAccountField = async (id, field, value) => {
     try {
       await axios.patch(`/api/profiles/${id}`, { [field]: value });

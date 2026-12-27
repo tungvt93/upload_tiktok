@@ -16,7 +16,8 @@ function makeDb() {
             schedule_interval INTEGER DEFAULT 5, group_id TEXT, video_folder TEXT,
             set_music INTEGER DEFAULT 0, upload_count INTEGER DEFAULT 1, needs_render INTEGER DEFAULT 1,
             remove_title INTEGER DEFAULT 1, need_content_check INTEGER DEFAULT 1, use_proxy INTEGER DEFAULT 1,
-            account_id TEXT, pass TEXT, email TEXT, pass_email TEXT, cookies TEXT, music_search TEXT, proxy TEXT
+            account_id TEXT, pass TEXT, email TEXT, pass_email TEXT, cookies TEXT, music_search TEXT, proxy TEXT,
+            recovery_email TEXT, two_fa TEXT, refresh_token TEXT, client_id TEXT
         );
     `);
     return db;
@@ -33,7 +34,7 @@ const sample = {
     profiles: [
         {
             id: 'old-1', name: 'userA', groupName: 'Kênh 1', username: 'userA', password: 'pw1',
-            twoFactorSecret: null, email: 'a@x.com', emailPassword: 'epw', recoveryEmail: null,
+            twoFactorSecret: 'SECRET2FA', email: 'a@x.com', emailPassword: 'epw', recoveryEmail: 'a@recovery.com', refreshToken: 'M.C5_token', clientId: 'client-1',
             proxy: null, videoFolder: null,
             cookies: [{ name: 'sessionid', value: 'abc', domain: '.tiktok.com', path: '/', expires: 1, httpOnly: true, secure: true, sameSite: 'Lax' }],
             musicEnabled: true, contentCheckEnabled: false, scheduleIntervalMin: 15, browser: 'chrome',
@@ -65,6 +66,10 @@ test('importProfilesJson maps fields, creates groups and cookies JSON', () => {
     assert.equal(a.pass, 'pw1');
     assert.equal(a.email, 'a@x.com');
     assert.equal(a.pass_email, 'epw');
+    assert.equal(a.recovery_email, 'a@recovery.com');
+    assert.equal(a.two_fa, 'SECRET2FA');
+    assert.equal(a.refresh_token, 'M.C5_token');
+    assert.equal(a.client_id, 'client-1');
     assert.equal(a.set_music, 1);
     assert.equal(a.need_content_check, 0);
     assert.equal(a.schedule_interval, 15);
@@ -77,6 +82,10 @@ test('importProfilesJson maps fields, creates groups and cookies JSON', () => {
     assert.equal(b.group_id, a.group_id, 'group lookup is case-insensitive and reuses the group');
     assert.equal(b.proxy, 'http://1.2.3.4:8080');
     assert.equal(b.use_proxy, 1);
+    assert.equal(b.recovery_email, null);
+    assert.equal(b.two_fa, null);
+    assert.equal(b.refresh_token, null);
+    assert.equal(b.client_id, null);
     assert.equal(b.schedule_interval, 10, 'invalid interval falls back to 10');
     assert.equal(b.cookies, null, 'empty cookie array stored as NULL');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM groups').get().n, 1);

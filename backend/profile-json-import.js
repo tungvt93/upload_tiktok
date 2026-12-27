@@ -7,7 +7,7 @@
 //   "groups": [],
 //   "profiles": [
 //     { "id", "name", "groupName", "username", "password", "twoFactorSecret",
-//       "email", "emailPassword", "recoveryEmail", "proxy", "videoFolder",
+//       "email", "emailPassword", "recoveryEmail", "refreshToken", "clientId", "proxy", "videoFolder",
 //       "cookies": [ {name, value, domain, path, expires, httpOnly, secure, sameSite} ],
 //       "musicEnabled", "contentCheckEnabled", "scheduleIntervalMin", "browser", ... }
 //   ]
@@ -20,12 +20,16 @@
 //   password             -> pass
 //   email                -> email
 //   emailPassword        -> pass_email
+//   recoveryEmail        -> recovery_email
+//   twoFactorSecret      -> two_fa
+//   refreshToken         -> refresh_token (Hotmail OAuth2 token, see hotmail-token.js)
+//   clientId             -> client_id
 //   proxy                -> proxy
 //   cookies (array)      -> cookies (stored as JSON text)
 //   musicEnabled         -> set_music
 //   contentCheckEnabled  -> need_content_check
 //   scheduleIntervalMin  -> schedule_interval
-// twoFactorSecret, recoveryEmail, browser, followers* have no local column and are ignored.
+// browser, followers* have no local column and are ignored.
 
 import fs from 'fs';
 import path from 'path';
@@ -108,8 +112,9 @@ export function importProfilesJson(db, data, uploadsDir) {
     const insertProfile = db.prepare(`
         INSERT INTO profiles (id, name, status, is_scheduled, auto_increment_schedule, schedule_interval,
             group_id, video_folder, set_music, upload_count, needs_render, remove_title,
-            need_content_check, use_proxy, account_id, pass, email, pass_email, cookies, proxy)
-        VALUES (?, ?, 'idle', 0, 1, ?, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+            need_content_check, use_proxy, account_id, pass, email, pass_email, cookies, proxy,
+            recovery_email, two_fa, refresh_token, client_id)
+        VALUES (?, ?, 'idle', 0, 1, ?, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const existingNames = new Set(
@@ -161,7 +166,11 @@ export function importProfilesJson(db, data, uploadsDir) {
                 str(profile.email),                        // email
                 str(profile.emailPassword),                // pass_email
                 cookiesText,                               // cookies
-                proxy                                      // proxy
+                proxy,                                     // proxy
+                str(profile.recoveryEmail),                // recovery_email
+                str(profile.twoFactorSecret),              // two_fa
+                str(profile.refreshToken ?? profile.refresh_token), // refresh_token
+                str(profile.clientId ?? profile.client_id) // client_id
             );
             existingNames.add(profileName.toLowerCase());
             results.imported++;

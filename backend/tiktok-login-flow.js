@@ -1,15 +1,20 @@
 import axios from 'axios';
 import { generateTotp, totpSecondsRemaining } from './totp.js';
+import { hasMailToken, openTokenMailbox, waitForTokenTikTokCode } from './hotmail-token.js';
 
 // TikTok login with id/password, then either:
 //   - 2FA (authenticator) screen  -> TOTP generated from profile.two_fa
 //   - "Verify it's really you"    -> Email option; the code is read from the profile's
-//                                    Hotmail/Outlook inbox. Outlook itself is signed in with
+//                                    Hotmail/Outlook inbox: through Microsoft Graph when the
+//                                    profile has refresh_token + client_id (hotmail-token.js),
+//                                    otherwise in the browser. Outlook itself is signed in with
 //                                    a single-use code sent to the recovery mail
 //                                    (profile.recovery_email), read from fviainboxes.com.
 // Selectors were taken from the live pages (Dec 2026).
 
 export const TIKTOK_STUDIO_URL = 'https://www.tiktok.com/tiktokstudio';
+// Email/username + password form; after login TikTok returns to TikTok Studio.
+const TIKTOK_EMAIL_LOGIN_URL = 'https://www.tiktok.com/login/phone-or-email/email?redirect_url=' + encodeURIComponent(TIKTOK_STUDIO_URL);
 const OUTLOOK_LOGIN_URL = 'https://login.live.com/login.srf?wa=wsignin1.0&wreply=https%3A%2F%2Foutlook.live.com%2Fowa%2F&id=292841';
 const OUTLOOK_INBOX_URL = 'https://outlook.live.com/mail/0/';
 const FVIA_BASE_URL = 'https://fviainboxes.com';
@@ -142,6 +147,14 @@ async function handleMicrosoftInterstitials(page, log) {
         const yes = await firstVisible(page, ['button:has-text("Yes")', '#idSIButton9', 'input[type="submit"][value="Yes"]']);
         if (yes) { await yes.click(); log('Outlook: "Stay signed in?" -> Yes'); return true; }
     }
+    // "We're updating our terms" — only goes on with Next.
+    if (/updating our terms/i.test(title) || await isVisible(page.locator('text=/updating our terms/i'))) {
+        const next = await firstVisible(page, [
+            'button:has-text("Next")', 'input[type="submit"][value="Next"]', '#iNext', '#idSIButton9',
+            'button[type="submit"]', 'input[type="submit"]'
+        ]);
+        if (next) { await next.click(); log('Outlook: "We\'re updating our terms" -> Next'); return true; }
+    }
     const skip = await firstVisible(page, [
         'button:has-text("Skip for now")', 'a:has-text("Skip for now")',
         'button:has-text("Not now")', 'button:has-text("No thanks")',
@@ -172,6 +185,7 @@ export async function loginOutlook(page, profile, { log = () => {}, shouldStop }
     await page.waitForTimeout(4000);
 
     let codeRequested = false;
+    let triedOtherWays = false;
     let codeAttempts = 0;
     let lastUnknown = '';
     const start = Date.now();
@@ -241,8 +255,43 @@ export async function loginOutlook(page, profile, { log = () => {}, shouldStop }
             continue;
         }
 
+        // 4a. Sign-in options list ("Verify your identity" / "Other ways to sign in"):
+        // pick the email-code option so the code goes to the recovery mail.
+        if (recoveryEmail && !codeRequested) {
+            const emailOption = await firstVisible(page, [
+                'text=/^(Send a code to|Email code to|Email)\\s+\\S+@\\S+/i',
+                '[role="button"]:has-text("@"):has-text("Email")',
+                '[role="button"]:has-text("@"):has-text("code")',
+                'div[data-testid="tile"]:has-text("@")',
+            ]);
+            if (emailOption) {
+                await emailOption.click();
+                log('Outlook: chose "send a code to email" instead of the password');
+                await page.waitForTimeout(4000);
+                continue;
+            }
+        }
+
         // 4. Password screen
         const pw = await firstVisible(page, ['#passwordEntry', 'input[name="passwd"]', 'input[type="password"]']);
+        if (pw && recoveryEmail && !codeRequested && !triedOtherWays) {
+            // Prefer the recovery-mail code over the password: open the other sign-in options.
+            triedOtherWays = true;
+            const otherWays = await firstVisible(page, [
+                'text=/Other ways to sign in/i',
+                'text=/Sign in another way/i',
+                'text=/Use a different verification option/i',
+                'text=/Use your code/i',
+                '#idA_PWD_SwitchToCredPicker',
+            ]);
+            if (otherWays) {
+                await otherWays.click();
+                log('Outlook: password screen -> "Other ways to sign in" (use the recovery mail)');
+                await page.waitForTimeout(4000);
+                continue;
+            }
+            log('Outlook: no "Other ways to sign in" link on the password screen, using the password');
+        }
         if (pw) {
             if (!mailPassword) throw new Error('Outlook asks for the mail password but the profile has none');
             await typeInto(page, pw, mailPassword);
@@ -368,10 +417,20 @@ async function openEmailLoginForm(page, log) {
     log('TikTok: clicked "Use phone / email / username"');
     await page.waitForTimeout(2500);
 
-    const emailLink = page.locator('a:has-text("Log in with email or username")').first();
-    await emailLink.waitFor({ state: 'visible', timeout: 20000 });
-    await emailLink.click();
-    log('TikTok: clicked "Log in with email or username"');
+    // The form is sometimes already shown, or the link is not an <a>; when it never shows,
+    // open the email/username form directly.
+    const userInput = page.locator('input[name="username"]').first();
+    if (await userInput.isVisible().catch(() => false)) return true;
+    const emailLink = page.locator('a:has-text("Log in with email or username")')
+        .or(page.getByText(/Log in with email or username/i)).first();
+    const shown = await emailLink.waitFor({ state: 'visible', timeout: 20000 }).then(() => true, () => false);
+    if (shown) {
+        await emailLink.click();
+        log('TikTok: clicked "Log in with email or username"');
+    } else {
+        log('TikTok: "Log in with email or username" not shown, opening the email login page directly');
+        await page.goto(TIKTOK_EMAIL_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    }
     await page.waitForTimeout(2500);
     return true;
 }
@@ -454,8 +513,9 @@ async function submitIdvCode(page, code, log) {
  * Full login. `context` is the profile's browser context (a second tab is opened for Outlook).
  * Returns 'already_logged_in' | 'complete'. Throws on failure.
  * `onStep(step)` reports progress for the session stats.
+ * `onMailTokenRotated(token)` receives the new Hotmail refresh token to store.
  */
-export async function loginTikTokAccount({ context, page, profile, log = () => {}, shouldStop, onStep = () => {} }) {
+export async function loginTikTokAccount({ context, page, profile, log = () => {}, shouldStop, onStep = () => {}, onMailTokenRotated }) {
     const username = (profile.account_id || '').trim() || (profile.email || '').trim();
     const password = profile.pass || '';
     if (!username || !password) throw new Error('Profile has no TikTok id (account_id) / password');
@@ -468,8 +528,28 @@ export async function loginTikTokAccount({ context, page, profile, log = () => {
     }
 
     onStep('entering_credentials');
+    const loginStartedAt = Date.now();
     await submitTikTokCredentials(page, username, password, log);
     onStep('submitted_credentials');
+
+    let tokenMailbox = null;
+    let useMailToken = hasMailToken(profile);
+    // On the "Verify it's really you" screen: make TikTok mail a code. Returns false when the
+    // code screen was already open and no new code could be requested (one is already on its way).
+    const requestEmailCode = async (state) => {
+        const idv = page.locator('#idv-modal-container, #idv-web-root').first();
+        if (state === 'email_verify') {
+            await page.bringToFront().catch(() => {});
+            await idv.getByText('Email', { exact: true }).first().click();
+            log('TikTok: chose Email verification — code sent');
+            return true;
+        }
+        const resend = page.locator('#idv-modal-container button:has-text("Resend code")').first();
+        if (!await resend.isEnabled().catch(() => false)) return false;
+        const clicked = await resend.click().then(() => true, () => false);
+        if (clicked) log('TikTok: clicked "Resend code"');
+        return clicked;
+    };
 
     const triedEmailCodes = new Set();
     let lastTotp = null;
@@ -521,22 +601,37 @@ export async function loginTikTokAccount({ context, page, profile, log = () => {
             if (emailAttempts >= 3) throw new Error('Email verification failed 3 times');
             emailAttempts += 1;
             onStep('retrieving_code');
+
+            if (useMailToken) {
+                let known = null;
+                try {
+                    tokenMailbox = tokenMailbox || await openTokenMailbox(profile, { onTokenRotated: onMailTokenRotated });
+                    known = await tokenMailbox.listTikTokCodes();
+                    log('Mail token: mailbox open (no Outlook sign-in needed)');
+                } catch (err) {
+                    useMailToken = false;
+                    log(`Mail token: ${err.message} — signing in to Outlook instead`);
+                }
+                if (known) {
+                    const requested = await requestEmailCode(state);
+                    // Without a new request the code may already be in the mailbox: only ignore older logins' codes.
+                    const old = requested ? known : known.filter((m) => m.receivedAt < loginStartedAt);
+                    onStep('code_sent');
+                    const code = await waitForTokenTikTokCode(tokenMailbox, new Set(old.map((m) => m.id)), { log, shouldStop, triedCodes: triedEmailCodes });
+                    triedEmailCodes.add(code);
+                    log('Mail token: TikTok code received');
+                    await submitIdvCode(page, code, log);
+                    onStep('code_submitted');
+                    await page.waitForTimeout(6000);
+                    continue;
+                }
+            }
+
             const mailPage = await context.newPage();
             try {
                 await loginOutlook(mailPage, profile, { log, shouldStop });
                 const baseline = await snapshotOutlookTikTokRows(mailPage);
-                if (state === 'email_verify') {
-                    await page.bringToFront().catch(() => {});
-                    const idv = page.locator('#idv-modal-container, #idv-web-root').first();
-                    await idv.getByText('Email', { exact: true }).first().click();
-                    log('TikTok: chose Email verification — code sent');
-                } else {
-                    const resend = page.locator('#idv-modal-container button:has-text("Resend code")').first();
-                    if (await resend.isEnabled().catch(() => false)) {
-                        await resend.click().catch(() => {});
-                        log('TikTok: clicked "Resend code"');
-                    }
-                }
+                await requestEmailCode(state);
                 onStep('code_sent');
                 await mailPage.bringToFront().catch(() => {});
                 const code = await waitForNewOutlookTikTokCode(mailPage, baseline, { log, shouldStop, triedCodes: triedEmailCodes });

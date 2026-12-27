@@ -307,6 +307,7 @@ try {
 
 // Migration: account_id, pass, email, pass_email — CSV import fields
 // recovery_email: mail khôi phục của email login (email); two_fa: mã 2FA của tài khoản
+// refresh_token + client_id: token OAuth2 để đọc hộp thư Hotmail không cần đăng nhập Outlook
 const csvImportFields = [
     { name: 'account_id', type: 'TEXT' },
     { name: 'pass', type: 'TEXT' },
@@ -314,6 +315,8 @@ const csvImportFields = [
     { name: 'pass_email', type: 'TEXT' },
     { name: 'recovery_email', type: 'TEXT' },
     { name: 'two_fa', type: 'TEXT' },
+    { name: 'refresh_token', type: 'TEXT' },
+    { name: 'client_id', type: 'TEXT' },
 ];
 for (const field of csvImportFields) {
     try {
@@ -1045,8 +1048,9 @@ app.post('/api/profiles/import-csv', (req, res) => {
         const insertProfile = db.prepare(`
             INSERT INTO profiles (id, name, status, is_scheduled, auto_increment_schedule, schedule_interval,
                 group_id, video_folder, set_music, upload_count, needs_render, remove_title,
-                need_content_check, use_proxy, account_id, pass, email, pass_email, cookies, music_search, proxy)
-            VALUES (?, ?, 'idle', 0, 1, 10, ?, ?, 1, 1, 1, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?)
+                need_content_check, use_proxy, account_id, pass, email, pass_email, cookies, music_search, proxy,
+                recovery_email, two_fa, refresh_token, client_id)
+            VALUES (?, ?, 'idle', 0, 1, 10, ?, ?, 1, 1, 1, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const existingNames = new Set(
@@ -1080,6 +1084,10 @@ app.post('/api/profiles/import-csv', (req, res) => {
             let cookies = (row.cookies || '').trim() || null;
             let musicSearch = (row.music_search || row.favorite_music || row.music || '').trim() || null;
             let proxy = (row.proxy || row.proxy_server || '').trim() || null;
+            const recoveryEmail = (row.recovery_email || '').trim() || null;
+            const twoFa = (row.two_fa || '').trim() || null;
+            let refreshToken = (row.refresh_token || '').trim() || null;
+            let clientId = (row.client_id || '').trim() || null;
 
             if (accountId && accountId.includes('|') && !pass && !email && !passEmail) {
                 const parts = accountId.split('|');
@@ -1087,6 +1095,8 @@ app.post('/api/profiles/import-csv', (req, res) => {
                 pass = parts[1] ? parts[1].trim() : null;
                 email = parts[2] ? parts[2].trim() : null;
                 passEmail = parts[3] ? parts[3].trim() : null;
+                refreshToken = refreshToken || (parts[4] || '').trim() || null;
+                clientId = clientId || (parts[5] || '').trim() || null;
             }
 
             const id = Date.now().toString() + '_' + Math.random().toString(36).slice(2, 8);
@@ -1099,7 +1109,8 @@ app.post('/api/profiles/import-csv', (req, res) => {
                 if (videoFolder) {
                     fs.mkdirSync(videoFolder, { recursive: true });
                 }
-                insertProfile.run(id, profileName, groupId, videoFolder, accountId, pass, email, passEmail, cookies, musicSearch, proxy);
+                insertProfile.run(id, profileName, groupId, videoFolder, accountId, pass, email, passEmail, cookies, musicSearch, proxy,
+                    recoveryEmail, twoFa, refreshToken, clientId);
                 existingNames.add(profileName.toLowerCase());
                 results.imported++;
             } catch (e) {
@@ -1835,7 +1846,7 @@ app.get('/api/kernels', (req, res) => {
 });
 
 app.patch('/api/profiles/:id', (req, res) => {
-    const { name, video_folder, proxy, recovery_email, two_fa, use_proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video } = req.body;
+    const { name, video_folder, proxy, recovery_email, two_fa, refresh_token, client_id, use_proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video } = req.body;
     const profileId = req.params.id;
 
     // Check if profile exists
@@ -1896,6 +1907,14 @@ app.patch('/api/profiles/:id', (req, res) => {
     if (two_fa !== undefined) {
         const val = typeof two_fa === 'string' ? two_fa.trim() || null : null;
         db.prepare('UPDATE profiles SET two_fa = ? WHERE id = ?').run(val, profileId);
+    }
+    if (refresh_token !== undefined) {
+        const val = typeof refresh_token === 'string' ? refresh_token.trim() || null : null;
+        db.prepare('UPDATE profiles SET refresh_token = ? WHERE id = ?').run(val, profileId);
+    }
+    if (client_id !== undefined) {
+        const val = typeof client_id === 'string' ? client_id.trim() || null : null;
+        db.prepare('UPDATE profiles SET client_id = ? WHERE id = ?').run(val, profileId);
     }
     if (use_proxy !== undefined || req.body.use_proxy !== undefined) {
         const targetVal = use_proxy !== undefined ? use_proxy : req.body.use_proxy;
@@ -1971,7 +1990,7 @@ app.post('/api/profiles/bulk-update', (req, res) => {
     }
 
     const allowedFields = [
-        'group_id', 'proxy', 'recovery_email', 'two_fa', 'use_proxy', 'is_scheduled', 'auto_increment_schedule',
+        'group_id', 'proxy', 'recovery_email', 'two_fa', 'refresh_token', 'client_id', 'use_proxy', 'is_scheduled', 'auto_increment_schedule',
         'schedule_interval', 'set_music', 'upload_count', 'channel_ids', 'needs_render',
         'remove_title', 'need_content_check', 'render_video_long', 'render_concat_video',
         'cookies', 'music_search', 'use_fingerprint', 'kernel_path'
@@ -7340,7 +7359,8 @@ async function runTikTokLogin(profile) {
             profile,
             log,
             shouldStop: () => session.stop,
-            onStep: (step) => { session.stats.step = step; }
+            onStep: (step) => { session.stats.step = step; },
+            onMailTokenRotated: (token) => db.prepare('UPDATE profiles SET refresh_token = ? WHERE id = ?').run(token, profileId)
         });
         session.stats.step = result; // 'complete' | 'already_logged_in'
 

@@ -60,10 +60,10 @@ const ImportCsvModal = ({
                 File JSON (version 3) có mảng <code>profiles</code>, mỗi profile gồm:
               </p>
               <p style={{ fontSize: '0.75rem', color: 'var(--accent)', fontFamily: 'monospace', marginBottom: '8px' }}>
-                name, groupName, username, password, email, emailPassword, proxy, cookies[], musicEnabled, contentCheckEnabled, scheduleIntervalMin
+                name, groupName, username, password, email, emailPassword, recoveryEmail, twoFactorSecret, refreshToken, clientId, proxy, cookies[], musicEnabled, contentCheckEnabled, scheduleIntervalMin
               </p>
               <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '16px' }}>
-                Hoặc CSV với các cột: profile_name, group_name, account_id, pass, email, pass_email, cookies, music_search
+                Hoặc CSV với các cột: profile_name, group_name, account_id, pass, email, pass_email, recovery_email, two_fa, refresh_token, client_id, cookies, music_search
               </p>
               <input
                 type="file"

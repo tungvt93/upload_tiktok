@@ -53,10 +53,14 @@ const EditProfileModal = ({
   // Local drafts for account fields: saved on blur, not on every keystroke
   const [recoveryDraft, setRecoveryDraft] = useState('');
   const [twoFaDraft, setTwoFaDraft] = useState('');
+  const [refreshTokenDraft, setRefreshTokenDraft] = useState('');
+  const [clientIdDraft, setClientIdDraft] = useState('');
   useEffect(() => {
     setRecoveryDraft(profile?.recovery_email || '');
     setTwoFaDraft(profile?.two_fa || '');
-  }, [profile?.id, profile?.recovery_email, profile?.two_fa]);
+    setRefreshTokenDraft(profile?.refresh_token || '');
+    setClientIdDraft(profile?.client_id || '');
+  }, [profile?.id, profile?.recovery_email, profile?.two_fa, profile?.refresh_token, profile?.client_id]);
 
   const saveAccountField = (field, draft, current) => {
     if ((draft || '') === (current || '')) return;
@@ -242,6 +246,31 @@ const EditProfileModal = ({
                   onChange={(e) => setTwoFaDraft(e.target.value)}
                   onBlur={() => saveAccountField('two_fa', twoFaDraft.trim(), profile.two_fa)}
                 />
+                <div className="field-title" style={{ fontSize: '0.75rem', margin: '10px 0 4px' }}>
+                  Refresh token (Hotmail)
+                </div>
+                <input
+                  className="input"
+                  style={{ fontSize: '0.75rem', padding: '8px 12px', width: '100%', marginBottom: '10px' }}
+                  placeholder="M.C5..."
+                  value={refreshTokenDraft}
+                  onChange={(e) => setRefreshTokenDraft(e.target.value)}
+                  onBlur={() => saveAccountField('refresh_token', refreshTokenDraft.trim(), profile.refresh_token)}
+                />
+                <div className="field-title" style={{ fontSize: '0.75rem', marginBottom: '4px' }}>
+                  Client ID (Hotmail)
+                </div>
+                <input
+                  className="input"
+                  style={{ fontSize: '0.75rem', padding: '8px 12px', width: '100%' }}
+                  placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                  value={clientIdDraft}
+                  onChange={(e) => setClientIdDraft(e.target.value)}
+                  onBlur={() => saveAccountField('client_id', clientIdDraft.trim(), profile.client_id)}
+                />
+                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
+                  Có đủ 2 trường này thì khi login sẽ đọc mã TikTok trực tiếp từ hộp thư, không cần đăng nhập Outlook.
+                </span>
               </div>
 
               {/* Proxy Server & Toggle */}
